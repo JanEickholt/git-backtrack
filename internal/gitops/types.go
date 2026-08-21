@@ -63,17 +63,18 @@ const (
 )
 
 type ForgeChange struct {
-	OriginalHash  plumbing.Hash
-	Operation     ForgeOperation
-	NewAuthor     *AuthorInfo
-	NewMessage    string
-	NewDate       *time.Time
-	CombineGroup  []plumbing.Hash
-	CombineAnchor plumbing.Hash
+	OriginalHash     plumbing.Hash
+	Operation        ForgeOperation
+	NewAuthor        *AuthorInfo
+	NewMessage       string
+	NewDate          *time.Time
+	NewCommitterDate *time.Time
+	CombineGroup     []plumbing.Hash
+	CombineAnchor    plumbing.Hash
 }
 
 func (c ForgeChange) HasChanges() bool {
-	return c.Operation != ForgeEdit || c.NewAuthor != nil || c.NewDate != nil || c.NewMessage != ""
+	return c.Operation != ForgeEdit || c.NewAuthor != nil || c.NewDate != nil || c.NewCommitterDate != nil || c.NewMessage != ""
 }
 
 type AuthorInfo struct {

@@ -130,8 +130,8 @@ func (hr *HistoryRewriter) forgeCommit(original *object.Commit, change ForgeChan
 	}
 	if change.NewDate != nil {
 		author.When = *change.NewDate
-		committer.When = *change.NewDate
 	}
+	committer.When = ResolveCommitterWhen(original, change)
 
 	message := original.Message
 	if change.NewMessage != "" {

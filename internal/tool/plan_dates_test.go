@@ -221,3 +221,24 @@ func parseTimeUTC(t *testing.T, value string) time.Time {
 func gitopsTestHash(prefix string) plumbing.Hash {
 	return plumbing.NewHash(prefix + strings.Repeat("0", 40-len(prefix)))
 }
+
+func TestEditChangeParsesCommitterDate(t *testing.T) {
+	change, _, err := editChange("abc", PlanOperation{
+		AuthorDate:    stringPtr("2024-05-01T10:00:00Z"),
+		CommitterDate: stringPtr("2024-05-01T10:03:00Z"),
+	})
+	if err != nil {
+		t.Fatalf("editChange: %v", err)
+	}
+	if change.NewDate == nil || change.NewCommitterDate == nil {
+		t.Fatalf("dates not parsed: %+v", change)
+	}
+	if !change.NewCommitterDate.After(*change.NewDate) {
+		t.Fatalf("committer %s should be after author %s", change.NewCommitterDate, change.NewDate)
+	}
+
+	_, _, err = editChange("abc", PlanOperation{CommitterDate: stringPtr("nope")})
+	if err == nil || err.Code != "invalid_committer_date" {
+		t.Fatalf("err = %v, want invalid_committer_date", err)
+	}
+}

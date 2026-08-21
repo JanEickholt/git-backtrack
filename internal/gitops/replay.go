@@ -294,7 +294,9 @@ func replayCommitEnv(commit *object.Commit, change ForgeChange, hasChange bool) 
 	}
 	if hasChange && change.NewDate != nil {
 		author.When = *change.NewDate
-		committer.When = *change.NewDate
+	}
+	if hasChange {
+		committer.When = ResolveCommitterWhen(commit, change)
 	}
 
 	return append(os.Environ(),

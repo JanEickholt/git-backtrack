@@ -137,9 +137,13 @@ Hashes may be full 40-character hashes or unambiguous hex prefixes of at least 7
 
 `validate` and `apply` responses may include informational `warnings` entries. Warnings never block the rewrite — they surface potential mistakes the caller should review.
 
-- `date_before_parent` — an edited `author_date` is earlier than the parent commit's `author_date`.
-- `date_after_child` — an edited `author_date` is later than a child commit's `author_date`.
+- `date_before_parent` — an edited `author_date` is earlier than the parent commit's post-plan `author_date`.
+- `date_after_child` — an edited `author_date` is later than a child commit's post-plan `author_date`.
 - `empty_edit` — an `edit` operation did not change any fields.
+
+## Author and committer dates
+
+Rewrites never write identical author and committer dates. When a plan changes an `author_date` without an explicit `committer_date`, the committer date is set 60–150 seconds after the author date, derived deterministically from the original commit hash — so the same plan always produces the same result, and rewritten commits don't share the uniform `author == committer` pattern that real histories rarely have. An explicit `committer_date` (RFC3339) on an `edit` operation overrides the offset. Commits whose dates the plan doesn't touch keep their original author/committer divergence untouched. This is a behavior change from earlier versions, which fused both dates to the new author date.
 
 ## Safety
 

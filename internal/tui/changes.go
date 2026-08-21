@@ -76,6 +76,10 @@ func cloneForgeChanges(changes []gitops.ForgeChange) []gitops.ForgeChange {
 			date := *change.NewDate
 			cloned[i].NewDate = &date
 		}
+		if change.NewCommitterDate != nil {
+			date := *change.NewCommitterDate
+			cloned[i].NewCommitterDate = &date
+		}
 		if change.CombineGroup != nil {
 			cloned[i].CombineGroup = append([]plumbing.Hash(nil), change.CombineGroup...)
 		}
@@ -112,6 +116,12 @@ func forgeChangeEqual(a, b gitops.ForgeChange) bool {
 		return false
 	}
 	if a.NewDate != nil && !a.NewDate.Equal(*b.NewDate) {
+		return false
+	}
+	if (a.NewCommitterDate == nil) != (b.NewCommitterDate == nil) {
+		return false
+	}
+	if a.NewCommitterDate != nil && !a.NewCommitterDate.Equal(*b.NewCommitterDate) {
 		return false
 	}
 	return true

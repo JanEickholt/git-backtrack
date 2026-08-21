@@ -29,19 +29,20 @@ type Plan struct {
 }
 
 type PlanOperation struct {
-	Op          string   `json:"op"`
-	Hash        string   `json:"hash,omitempty"`
-	Hashes      []string `json:"hashes,omitempty"`
-	Anchor      string   `json:"anchor,omitempty"`
-	AuthorName  *string  `json:"author_name,omitempty"`
-	AuthorEmail *string  `json:"author_email,omitempty"`
-	AuthorDate  *string  `json:"author_date,omitempty"`
-	Message     *string  `json:"message,omitempty"`
-	Adjustment  *string  `json:"adjustment,omitempty"`
-	Days        *int     `json:"days,omitempty"`
-	PerDayHours *float64 `json:"per_day_hours,omitempty"`
-	TotalHours  *float64 `json:"total_hours,omitempty"`
-	StartDate   *string  `json:"start_date,omitempty"`
+	Op            string   `json:"op"`
+	Hash          string   `json:"hash,omitempty"`
+	Hashes        []string `json:"hashes,omitempty"`
+	Anchor        string   `json:"anchor,omitempty"`
+	AuthorName    *string  `json:"author_name,omitempty"`
+	AuthorEmail   *string  `json:"author_email,omitempty"`
+	AuthorDate    *string  `json:"author_date,omitempty"`
+	Message       *string  `json:"message,omitempty"`
+	Adjustment    *string  `json:"adjustment,omitempty"`
+	CommitterDate *string  `json:"committer_date,omitempty"`
+	Days          *int     `json:"days,omitempty"`
+	PerDayHours   *float64 `json:"per_day_hours,omitempty"`
+	TotalHours    *float64 `json:"total_hours,omitempty"`
+	StartDate     *string  `json:"start_date,omitempty"`
 }
 
 type Error struct {
@@ -625,7 +626,7 @@ func toolHelp() HelpResponse {
 			Operations:   "array, required, contains edit/drop/fold operations",
 		},
 		OperationSchemas: []OperationSchema{
-			{Op: "edit", Required: []string{"op", "hash"}, Optional: []string{"author_name", "author_email", "author_date", "message"}, Description: "Edit metadata/message for one commit. author_name and author_email must be supplied together. author_date must be RFC3339."},
+			{Op: "edit", Required: []string{"op", "hash"}, Optional: []string{"author_name", "author_email", "author_date", "committer_date", "message"}, Description: "Edit metadata/message for one commit. author_name and author_email must be supplied together. Dates must be RFC3339. When author_date changes without committer_date, the committer date is set to author date plus a deterministic 60-150s offset derived from the original hash; an explicit committer_date overrides that."},
 			{Op: "drop", Required: []string{"op", "hash"}, Description: "Drop one commit during replay."},
 			{Op: "fold", Required: []string{"op", "hashes", "anchor"}, Description: "Fold multiple commits into one. hashes must contain at least two commits; anchor must be one of hashes and provides message/date metadata."},
 			{Op: "smart_adjust", Required: []string{"op", "hashes", "adjustment"}, Description: "Adjust selected commit author dates with the same weighted distribution as the TUI smart adjust field. adjustment accepts +10h, -30m, 1d, or compound values like 1h +30m."},
@@ -663,6 +664,7 @@ func toolHelp() HelpResponse {
 			"hash_not_found",
 			"hash_not_reachable",
 			"invalid_author_date",
+			"invalid_committer_date",
 			"invalid_date",
 			"invalid_date_filter",
 			"invalid_date_range",
@@ -703,6 +705,7 @@ func toolHelp() HelpResponse {
 			"restore refuses to run without --yes.",
 			"No-op plans return ok without creating a backup.",
 			"Date-ordering warnings compare resolved post-plan dates; commits dropped or folded by the same plan are compared using their pre-rewrite dates.",
+			"Rewrites that change an author date without committer_date set the committer date 60-150s after the author date (deterministic per commit), so author and committer dates never come out identical.",
 		},
 		RecommendedSequence: []string{
 			"git-backtrack help --json",
@@ -1014,6 +1017,14 @@ func editChange(hash string, op PlanOperation) (gitops.ForgeChange, *Warning, *E
 		}
 		change.NewDate = &parsed
 	}
+	if op.CommitterDate != nil {
+		parsed, err := time.Parse(time.RFC3339, *op.CommitterDate)
+		if err != nil {
+			toolErr := Error{Code: "invalid_committer_date", Message: "committer_date must be RFC3339", Hash: hash}
+			return change, nil, &toolErr
+		}
+		change.NewCommitterDate = &parsed
+	}
 	if op.Message != nil {
 		change.NewMessage = *op.Message
 	}
@@ -1025,7 +1036,7 @@ func editChange(hash string, op PlanOperation) (gitops.ForgeChange, *Warning, *E
 }
 
 func resolvedEditOperation(hash string, op PlanOperation) PlanOperation {
-	return PlanOperation{Op: "edit", Hash: hash, AuthorName: op.AuthorName, AuthorEmail: op.AuthorEmail, AuthorDate: op.AuthorDate, Message: op.Message}
+	return PlanOperation{Op: "edit", Hash: hash, AuthorName: op.AuthorName, AuthorEmail: op.AuthorEmail, AuthorDate: op.AuthorDate, CommitterDate: op.CommitterDate, Message: op.Message}
 }
 
 func resolvedDistributeOperation(hashes []string, op PlanOperation) PlanOperation {
