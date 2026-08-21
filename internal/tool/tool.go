@@ -81,18 +81,20 @@ type ListResponse struct {
 }
 
 type ValidateResponse struct {
-	OK                 bool            `json:"ok"`
-	Ref                string          `json:"ref,omitempty"`
-	Head               string          `json:"head,omitempty"`
+	OK                 bool        `json:"ok"`
+	Ref                string      `json:"ref,omitempty"`
+	Head               string      `json:"head,omitempty"`
+	Summary            *PlanSummary `json:"summary,omitempty"`
 	ResolvedOperations []PlanOperation `json:"resolved_operations,omitempty"`
-	Warnings           []Warning       `json:"warnings,omitempty"`
-	Errors             []Error         `json:"errors,omitempty"`
+	Warnings           []Warning   `json:"warnings,omitempty"`
+	Errors             []Error     `json:"errors,omitempty"`
 }
 
 type ApplyResponse struct {
 	OK          bool              `json:"ok"`
 	Ref         string            `json:"ref,omitempty"`
 	Head        string            `json:"head,omitempty"`
+	Summary     *PlanSummary      `json:"summary,omitempty"`
 	BackupRef   string            `json:"backup_ref,omitempty"`
 	ChangedRefs map[string]string `json:"changed_refs,omitempty"`
 	Warnings    []Warning         `json:"warnings,omitempty"`
@@ -170,6 +172,7 @@ type validationResult struct {
 	commits    []gitops.CommitInfo
 	resolved   []PlanOperation
 	changes    []gitops.ForgeChange
+	summary    *PlanSummary
 	warnings   []Warning
 	errors     []Error
 	hasReplay  bool
@@ -437,7 +440,7 @@ func runValidate(args []string, stdout io.Writer, stderr io.Writer) int {
 	}
 
 	result, status := validatePlanFromPath(*repoPath, *planPath)
-	writeJSON(stdout, ValidateResponse{OK: len(result.errors) == 0, Ref: result.ref, Head: result.head, ResolvedOperations: result.resolved, Warnings: result.warnings, Errors: result.errors}, *compact)
+	writeJSON(stdout, ValidateResponse{OK: len(result.errors) == 0, Ref: result.ref, Head: result.head, Summary: result.summary, ResolvedOperations: result.resolved, Warnings: result.warnings, Errors: result.errors}, *compact)
 	return status
 }
 
@@ -460,11 +463,11 @@ func runApply(args []string, stdout io.Writer, stderr io.Writer) int {
 	}
 	if !*yes {
 		result.errors = append(result.errors, errorObject("confirmation_required", "apply requires --yes"))
-		writeJSON(stdout, ApplyResponse{OK: false, Ref: result.ref, Head: result.head, Warnings: result.warnings, Errors: result.errors}, *compact)
+		writeJSON(stdout, ApplyResponse{OK: false, Ref: result.ref, Head: result.head, Summary: result.summary, Warnings: result.warnings, Errors: result.errors}, *compact)
 		return 1
 	}
 	if len(result.changes) == 0 {
-		writeJSON(stdout, ApplyResponse{OK: true, Ref: result.ref, Head: result.head, ChangedRefs: map[string]string{}, Warnings: result.warnings}, *compact)
+		writeJSON(stdout, ApplyResponse{OK: true, Ref: result.ref, Head: result.head, Summary: result.summary, ChangedRefs: map[string]string{}, Warnings: result.warnings}, *compact)
 		return 0
 	}
 
@@ -490,7 +493,7 @@ func runApply(args []string, stdout io.Writer, stderr io.Writer) int {
 		return 1
 	}
 
-	writeJSON(stdout, ApplyResponse{OK: true, Ref: result.ref, Head: result.head, BackupRef: backupRef, ChangedRefs: changedRefsJSON(rewriteResult.ChangedRefs), Warnings: result.warnings}, *compact)
+	writeJSON(stdout, ApplyResponse{OK: true, Ref: result.ref, Head: result.head, Summary: result.summary, BackupRef: backupRef, ChangedRefs: changedRefsJSON(rewriteResult.ChangedRefs), Warnings: result.warnings}, *compact)
 	return 0
 }
 
@@ -619,8 +622,8 @@ func toolHelp() HelpResponse {
 		},
 		ResponseShapes: map[string]string{
 			"list":     "{ok, ref, head, branch, total, limit, offset, remaining, truncated, commits[], errors[]}",
-			"validate": "{ok, ref, head, resolved_operations[], warnings[], errors[]}",
-			"apply":    "{ok, ref, head, backup_ref, changed_refs, warnings[], errors[]}",
+			"validate": "{ok, ref, head, summary{commits_affected, dates_changed, before{min,max}, after{min,max}}, resolved_operations[], warnings[], errors[]}",
+			"apply":    "{ok, ref, head, summary, backup_ref, changed_refs, warnings[], errors[]}",
 			"backups":  "{ok, backups[{name, ref, created_at}], errors[]}",
 			"restore":  "{ok, backup_ref, restored_refs[], warnings[], errors[]}",
 		},
@@ -670,6 +673,7 @@ func toolHelp() HelpResponse {
 			"apply creates refs/backtrack-backup/* before real rewrites.",
 			"restore refuses to run without --yes.",
 			"No-op plans return ok without creating a backup.",
+			"Date-ordering warnings compare resolved post-plan dates; commits dropped or folded by the same plan are compared using their pre-rewrite dates.",
 		},
 		RecommendedSequence: []string{
 			"git-backtrack help --json",
@@ -754,6 +758,8 @@ func validatePlan(repo *gitops.Repository, plan Plan) validationResult {
 		return result
 	}
 	result.warnings = append(result.warnings, validateDateOrdering(changes, commits)...)
+	summary := buildPlanSummary(changes, commits)
+	result.summary = &summary
 	return result
 }
 
@@ -1121,71 +1127,6 @@ func toolDurationUnit(unit string) (time.Duration, bool) {
 	default:
 		return 0, false
 	}
-}
-
-// validateDateOrdering inspects edited commits whose author_date was changed
-// and emits informational warnings when the new date is earlier than a parent
-// commit's author_date, or later than a child commit's author_date. The
-// commits slice is ordered newest-first per ListCommitsFromRefWithGraph.
-func validateDateOrdering(changes []gitops.ForgeChange, commits []gitops.CommitInfo) []Warning {
-	edits := make(map[string]time.Time)
-	for _, change := range changes {
-		if change.NewDate == nil {
-			continue
-		}
-		edits[strings.ToLower(change.OriginalHash.String())] = *change.NewDate
-	}
-	if len(edits) == 0 {
-		return nil
-	}
-
-	commitByHash := make(map[string]gitops.CommitInfo, len(commits))
-	for _, commit := range commits {
-		commitByHash[strings.ToLower(commit.Hash.String())] = commit
-	}
-
-	seen := make(map[string]bool)
-	var warnings []Warning
-	for hash, newDate := range edits {
-		commit, ok := commitByHash[hash]
-		if !ok {
-			continue
-		}
-		for _, parentHash := range commit.Parents {
-			parentKey := strings.ToLower(parentHash.String())
-			parent, ok := commitByHash[parentKey]
-			if !ok {
-				continue
-			}
-			if newDate.Before(parent.AuthorDate) {
-				key := "date_before_parent:" + hash
-				if !seen[key] {
-					seen[key] = true
-					warnings = append(warnings, Warning{Code: "date_before_parent", Message: "edited author_date is earlier than parent commit's author_date", Hash: hash})
-				}
-			}
-		}
-		for _, candidate := range commits {
-			matches := false
-			for _, parentHash := range candidate.Parents {
-				if strings.ToLower(parentHash.String()) == hash {
-					matches = true
-					break
-				}
-			}
-			if !matches {
-				continue
-			}
-			if newDate.After(candidate.AuthorDate) {
-				key := "date_after_child:" + hash
-				if !seen[key] {
-					seen[key] = true
-					warnings = append(warnings, Warning{Code: "date_after_child", Message: "edited author_date is later than child commit's author_date", Hash: hash})
-				}
-			}
-		}
-	}
-	return warnings
 }
 
 func seenOperation(seen map[string]string, hash string, op string) string {
