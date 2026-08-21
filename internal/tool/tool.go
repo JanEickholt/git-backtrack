@@ -38,6 +38,10 @@ type PlanOperation struct {
 	AuthorDate  *string  `json:"author_date,omitempty"`
 	Message     *string  `json:"message,omitempty"`
 	Adjustment  *string  `json:"adjustment,omitempty"`
+	Days        *int     `json:"days,omitempty"`
+	PerDayHours *float64 `json:"per_day_hours,omitempty"`
+	TotalHours  *float64 `json:"total_hours,omitempty"`
+	StartDate   *string  `json:"start_date,omitempty"`
 }
 
 type Error struct {
@@ -625,6 +629,7 @@ func toolHelp() HelpResponse {
 			{Op: "drop", Required: []string{"op", "hash"}, Description: "Drop one commit during replay."},
 			{Op: "fold", Required: []string{"op", "hashes", "anchor"}, Description: "Fold multiple commits into one. hashes must contain at least two commits; anchor must be one of hashes and provides message/date metadata."},
 			{Op: "smart_adjust", Required: []string{"op", "hashes", "adjustment"}, Description: "Adjust selected commit author dates with the same weighted distribution as the TUI smart adjust field. adjustment accepts +10h, -30m, 1d, or compound values like 1h +30m."},
+			{Op: "distribute", Required: []string{"op", "hashes", "days", "total_hours"}, Optional: []string{"per_day_hours", "start_date"}, Description: "Spread selected commits across business days: total_hours of effort is allocated by commit weight and filled sequentially into per-day working windows (default 8h/day, 09:00 start), skipping weekends; effort crossing a window boundary carries into the next working window, so realized effort sums to total_hours. start_date (YYYY-MM-DD) defaults to the oldest selected commit's date. Fails with schedule_capacity_exceeded when total_hours exceeds days x per_day_hours."},
 		},
 		ExamplePlan: Plan{
 			Version:      planVersion,
@@ -661,9 +666,14 @@ func toolHelp() HelpResponse {
 			"invalid_date",
 			"invalid_date_filter",
 			"invalid_date_range",
+			"invalid_distribute_schedule",
 			"invalid_field",
 			"invalid_hash",
 			"invalid_adjustment",
+			"invalid_days",
+			"invalid_per_day_hours",
+			"invalid_start_date",
+			"invalid_total_hours",
 			"list_backups_failed",
 			"merge_replay_unsupported",
 			"missing_expected_head",
@@ -675,6 +685,7 @@ func toolHelp() HelpResponse {
 			"resolve_ref_failed",
 			"restore_failed",
 			"root_replay_unsupported",
+			"schedule_capacity_exceeded",
 			"smart_adjust_requires_multiple_commits",
 			"unknown_operation",
 			"unsupported_plan_version",
@@ -910,6 +921,75 @@ func resolveOperations(operations []PlanOperation, resolver hashResolver, commit
 			changes = append(changes, smartChanges...)
 			resolved = append(resolved, PlanOperation{Op: "smart_adjust", Hashes: resolvedHashes, Adjustment: op.Adjustment})
 
+		case "distribute":
+			if len(op.Hashes) == 0 {
+				errorsOut = append(errorsOut, errorObject("missing_hash", "distribute requires at least one hash"))
+				continue
+			}
+			if op.TotalHours == nil || *op.TotalHours <= 0 {
+				errorsOut = append(errorsOut, errorObject("invalid_total_hours", "distribute requires positive total_hours"))
+				continue
+			}
+			if op.Days == nil || *op.Days < 1 {
+				errorsOut = append(errorsOut, errorObject("invalid_days", "distribute requires days >= 1"))
+				continue
+			}
+			if op.PerDayHours != nil && (*op.PerDayHours <= 0 || *op.PerDayHours > gitops.MaxDistributePerDayHours) {
+				errorsOut = append(errorsOut, errorObject("invalid_per_day_hours", fmt.Sprintf("per_day_hours must be between 0 and %v", gitops.MaxDistributePerDayHours)))
+				continue
+			}
+			if hasIntraListDuplicate(op.Hashes) {
+				errorsOut = append(errorsOut, errorObject("duplicate_operation", "distribute hashes must be unique within the operation"))
+				continue
+			}
+			var startDate *time.Time
+			if op.StartDate != nil && strings.TrimSpace(*op.StartDate) != "" {
+				parsed, err := time.Parse("2006-01-02", strings.TrimSpace(*op.StartDate))
+				if err != nil {
+					errorsOut = append(errorsOut, errorObject("invalid_start_date", "start_date must use YYYY-MM-DD"))
+					continue
+				}
+				startDate = &parsed
+			}
+
+			resolvedHashes, distErrs := resolveHashList(op.Hashes, resolver)
+			errorsOut = append(errorsOut, distErrs...)
+			if len(resolvedHashes) != len(op.Hashes) {
+				continue
+			}
+			if duplicateOp := findDuplicate(resolvedHashes, seen); duplicateOp != "" {
+				errorsOut = append(errorsOut, Error{Code: "duplicate_operation", Message: fmt.Sprintf("commit already has %s operation", duplicateOp), Hash: resolvedHashes[0]})
+				continue
+			}
+
+			schedule := gitops.DistributeSchedule{
+				Days:        *op.Days,
+				PerDayHours: floatValueOr(op.PerDayHours),
+				TotalHours:  *op.TotalHours,
+				StartDate:   startDate,
+			}
+			dates, err := gitops.DistributeCommitDates(commits, resolvedHashes, schedule)
+			if err != nil {
+				if errors.Is(err, gitops.ErrScheduleCapacityExceeded) {
+					errorsOut = append(errorsOut, errorObject("schedule_capacity_exceeded", err.Error()))
+					continue
+				}
+				errorsOut = append(errorsOut, errorObject("invalid_distribute_schedule", err.Error()))
+				continue
+			}
+			for _, commit := range commits {
+				hash := strings.ToLower(commit.Hash.String())
+				if !containsString(resolvedHashes, hash) {
+					continue
+				}
+				newDate, ok := dates[hash]
+				if !ok {
+					continue
+				}
+				changes = append(changes, gitops.ForgeChange{OriginalHash: commit.Hash, NewDate: &newDate})
+			}
+			resolved = append(resolved, resolvedDistributeOperation(resolvedHashes, op))
+
 		default:
 			errorsOut = append(errorsOut, Error{Code: "unknown_operation", Message: fmt.Sprintf("unknown operation %q", op.Op)})
 		}
@@ -946,6 +1026,57 @@ func editChange(hash string, op PlanOperation) (gitops.ForgeChange, *Warning, *E
 
 func resolvedEditOperation(hash string, op PlanOperation) PlanOperation {
 	return PlanOperation{Op: "edit", Hash: hash, AuthorName: op.AuthorName, AuthorEmail: op.AuthorEmail, AuthorDate: op.AuthorDate, Message: op.Message}
+}
+
+func resolvedDistributeOperation(hashes []string, op PlanOperation) PlanOperation {
+	return PlanOperation{Op: "distribute", Hashes: hashes, Days: op.Days, PerDayHours: op.PerDayHours, TotalHours: op.TotalHours, StartDate: op.StartDate}
+}
+
+func resolveHashList(values []string, resolver hashResolver) ([]string, []Error) {
+	resolved := make([]string, 0, len(values))
+	var errs []Error
+	for _, value := range values {
+		hash, hashErrs := resolver.resolve(value)
+		errs = append(errs, hashErrs...)
+		if hash != "" {
+			resolved = append(resolved, hash)
+		}
+	}
+	return resolved, errs
+}
+
+// findDuplicate reports the operation already registered for any of the
+// hashes, registering them otherwise.
+func findDuplicate(hashes []string, seen map[string]string) string {
+	for _, hash := range hashes {
+		if previous := seenOperation(seen, hash, "distribute"); previous != "" {
+			return previous
+		}
+	}
+	return ""
+}
+
+// hasIntraListDuplicate reports duplicate hashes inside one operation's hash
+// list (case-insensitive, trimmed).
+func hasIntraListDuplicate(hashes []string) bool {
+	set := make(map[string]bool, len(hashes))
+	for _, hash := range hashes {
+		key := strings.ToLower(strings.TrimSpace(hash))
+		if set[key] {
+			return true
+		}
+		set[key] = true
+	}
+	return false
+}
+
+// floatValueOr returns the per-day hours or 0 to let the gitops scheduler own
+// the default.
+func floatValueOr(value *float64) float64 {
+	if value == nil || *value <= 0 {
+		return 0
+	}
+	return *value
 }
 
 type hashResolver struct {
