@@ -187,6 +187,7 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 			scope = "global"
 		}
 		fmt.Fprintf(stdout, "stored %s auth config for %s\n", scope, strings.TrimSpace(*email))
+		fmt.Fprintln(stdout, "note: tokens and keys are stored encoded, not encrypted, in git config; anyone who can read this machine's git config can recover them")
 		return 0
 
 	case "get":

@@ -2,6 +2,21 @@
 
 `git-backtrack` is an interactive history editor for local Git branches. It can edit commit metadata, drop commits, and fold commits together using a guarded replay workflow that creates backups before rewriting history.
 
+## Install
+
+Build from source into your personal bin directory (`~/.local/bin` by default — make sure it is on your `PATH`):
+
+```sh
+make install
+```
+
+Override the destination with `PREFIX=/usr/local make install`. To run without installing, build and use the repo-root binary:
+
+```sh
+go build -o git-backtrack ./cmd/git-backtrack
+./git-backtrack
+```
+
 ## Usage
 
 Start the TUI in the current repository:
@@ -42,7 +57,7 @@ git-backtrack auth list
 git-backtrack auth get --email alice@example.com --show-tokens
 ```
 
-Global Git config is used by default (`--global` is accepted for compatibility). Add `--local` to store entries only in the current repository. The TUI Settings screen also includes an Auth keys submenu for editing GitHub token, GitLab token, and importing a GPG private key per email. The key material is stored encoded, not encrypted, in Git config; auth output shows only the derived fingerprint/status. During rewrites, a configured per-email GPG private key overrides the default `user.signingkey` when signing commits for that email.
+Global Git config is used by default (`--global` is accepted for compatibility). Add `--local` to store entries only in the current repository. The TUI Settings screen also includes an Auth keys submenu for editing GitHub token, GitLab token, and importing a GPG private key per email. The key material is stored encoded, not encrypted, in Git config — anyone who can read this machine's Git config can recover it, so treat these entries as secrets and never commit them. `auth set` prints this warning on every store; auth output shows only the derived fingerprint/status otherwise. During rewrites, a configured per-email GPG private key overrides the default `user.signingkey` when signing commits for that email.
 
 Rewrites now sign commits automatically when a per-email GPG (or SSH) key is configured for the commit author's email, even if global `commit.gpgsign` is not set to `true`. Commits authored by emails without a configured key remain unsigned unless `commit.gpgsign=true` is set globally. This keeps the no-sign default while letting opted-in accounts produce signed history without extra flags.
 
