@@ -163,3 +163,5 @@ Rewrites never write identical author and committer dates. When a plan changes a
 ## Safety
 
 History rewrites are only applied after validation. `apply` requires explicit confirmation, checks the expected head, and creates a backup ref before changing history.
+
+Deferred improvements and known limitations are tracked in [FOLLOWUPS.md](FOLLOWUPS.md).
