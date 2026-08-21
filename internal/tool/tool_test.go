@@ -111,6 +111,17 @@ func TestRunHelpOutputsToolContract(t *testing.T) {
 	if len(response.ExamplePlan.Operations) == 0 {
 		t.Fatalf("help missing example plan operations")
 	}
+	// Every documented operation must appear in the example plan so agents
+	// copying it see all first-class ops.
+	exampleOps := make(map[string]bool, len(response.ExamplePlan.Operations))
+	for _, op := range response.ExamplePlan.Operations {
+		exampleOps[strings.ToLower(op.Op)] = true
+	}
+	for _, schema := range response.OperationSchemas {
+		if !exampleOps[strings.ToLower(schema.Op)] {
+			t.Fatalf("example plan missing documented operation %q", schema.Op)
+		}
+	}
 }
 
 func TestValidateResolvesUnambiguousShortHash(t *testing.T) {

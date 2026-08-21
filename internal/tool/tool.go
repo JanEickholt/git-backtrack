@@ -596,6 +596,9 @@ func runRestore(args []string, stdout io.Writer, stderr io.Writer) int {
 func toolHelp() HelpResponse {
 	exampleMessage := "new commit message"
 	exampleAdjustment := "+10h"
+	exampleDays := 10
+	exampleTotalHours := 44.0
+	examplePerDayHours := 6.0
 	return HelpResponse{
 		OK:          true,
 		Name:        "git-backtrack tool mode",
@@ -641,6 +644,7 @@ func toolHelp() HelpResponse {
 				{Op: "drop", Hash: "fedcba9876543210fedcba9876543210fedcba98"},
 				{Op: "fold", Hashes: []string{"1111111", "2222222"}, Anchor: "2222222"},
 				{Op: "smart_adjust", Hashes: []string{"3333333", "4444444", "5555555"}, Adjustment: &exampleAdjustment},
+				{Op: "distribute", Hashes: []string{"6666666", "7777777"}, Days: &exampleDays, TotalHours: &exampleTotalHours, PerDayHours: &examplePerDayHours},
 			},
 		},
 		ResponseShapes: map[string]string{
