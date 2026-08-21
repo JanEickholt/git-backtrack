@@ -81,13 +81,13 @@ type ListResponse struct {
 }
 
 type ValidateResponse struct {
-	OK                 bool        `json:"ok"`
-	Ref                string      `json:"ref,omitempty"`
-	Head               string      `json:"head,omitempty"`
-	Summary            *PlanSummary `json:"summary,omitempty"`
+	OK                 bool            `json:"ok"`
+	Ref                string          `json:"ref,omitempty"`
+	Head               string          `json:"head,omitempty"`
+	Summary            *PlanSummary    `json:"summary,omitempty"`
 	ResolvedOperations []PlanOperation `json:"resolved_operations,omitempty"`
-	Warnings           []Warning   `json:"warnings,omitempty"`
-	Errors             []Error     `json:"errors,omitempty"`
+	Warnings           []Warning       `json:"warnings,omitempty"`
+	Errors             []Error         `json:"errors,omitempty"`
 }
 
 type ApplyResponse struct {
@@ -244,11 +244,23 @@ func runList(args []string, stdout io.Writer, stderr io.Writer) int {
 	author := fs.String("author", "", "only commits whose author name/email matches this pattern")
 	email := fs.String("email", "", "only commits whose author email matches this pattern")
 	mail := fs.String("mail", "", "alias for --email")
+	fields := fs.String("fields", "", "comma-separated projection of commit fields (hash, short_hash, parents, author_name, author_email, author_date, subject, message, additions, deletions); omitted keys stay out of the response; requesting additions/deletions implies --stats")
 	_ = fs.Bool("json", true, "emit JSON")
 	compact := fs.Bool("compact", false, "emit JSON on a single line")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	fields2 := strings.TrimSpace(*fields)
+	var projection fieldProjection
+	if fields2 != "" {
+		parsed, fieldErr := parseListFields(fields2)
+		if fieldErr != nil {
+			writeJSON(stdout, ListResponse{OK: false, Errors: []Error{errorObject(fieldErr.code, fieldErr.message)}}, *compact)
+			return 2
+		}
+		projection = parsed
+	}
+	includeStats := *stats || projection.wantsStats()
 	filter, filterErr := buildListFilter(*date, *dateRange, firstNonEmpty(*since, *after), firstNonEmpty(*until, *before), *author, firstNonEmpty(*email, *mail))
 	if filterErr != nil {
 		writeJSON(stdout, ListResponse{OK: false, Errors: []Error{errorObject(filterErr.code, filterErr.message)}}, *compact)
@@ -271,13 +283,18 @@ func runList(args []string, stdout io.Writer, stderr io.Writer) int {
 	}
 
 	effectiveLimit, effectiveOffset, remaining, truncated := listWindow(total, *limit, *offset, *all)
-	commits, err := listCommitsForResponse(repo, ref, *stats, effectiveLimit, effectiveOffset, *all, filter)
+	commits, err := listCommitsForResponse(repo, ref, includeStats, effectiveLimit, effectiveOffset, *all, filter)
 	if err != nil {
 		writeJSON(stdout, ListResponse{OK: false, Ref: ref, Head: refHash, Errors: []Error{errorObject("list_commits_failed", err.Error())}}, *compact)
 		return 1
 	}
 
-	writeJSON(stdout, ListResponse{OK: true, Ref: ref, Head: refHash, Branch: branch, Total: total, Limit: effectiveLimit, Offset: effectiveOffset, Remaining: remaining, Truncated: truncated, Commits: jsonCommits(commits, *stats)}, *compact)
+	if len(projection) > 0 {
+		projected := jsonProjectedCommits(commits, projection)
+		writeJSON(stdout, ProjectedListResponse{OK: true, Ref: ref, Head: refHash, Branch: branch, Total: total, Limit: effectiveLimit, Offset: effectiveOffset, Remaining: remaining, Truncated: truncated, Commits: projected}, *compact)
+		return 0
+	}
+	writeJSON(stdout, ListResponse{OK: true, Ref: ref, Head: refHash, Branch: branch, Total: total, Limit: effectiveLimit, Offset: effectiveOffset, Remaining: remaining, Truncated: truncated, Commits: jsonCommits(commits, includeStats)}, *compact)
 	return 0
 }
 
@@ -586,7 +603,7 @@ func toolHelp() HelpResponse {
 		},
 		Commands: []CommandHelp{
 			{Name: "help", Usage: "git-backtrack help --json", Description: "Print this machine-readable tool contract.", Flags: []string{"--json", "--compact"}},
-			{Name: "list", Usage: "git-backtrack list --path . --json [--ref main] [--limit N] [--offset N] [--date YYYY-MM-DD] [--date-range YYYY-MM-DD..YYYY-MM-DD] [--author PATTERN] [--email PATTERN] [--stats] [--all]", Description: "List reachable commits for a ref and return current head metadata. Defaults to the 5 newest commits; pass --offset to skip newer ones, date/author filters to narrow results, --stats for additions/deletions, or --all / --limit 0 for every reachable commit.", Flags: []string{"--path <repo>", "--ref <ref-or-branch>", "--limit <n>", "--offset <n>", "--date <yyyy-mm-dd>", "--date-range <yyyy-mm-dd..yyyy-mm-dd>", "--since <date>", "--after <date>", "--until <date>", "--before <date>", "--author <pattern>", "--email <pattern>", "--mail <pattern>", "--stats", "--all", "--json", "--compact"}},
+			{Name: "list", Usage: "git-backtrack list --path . --json [--ref main] [--limit N] [--offset N] [--date YYYY-MM-DD] [--date-range YYYY-MM-DD..YYYY-MM-DD] [--author PATTERN] [--email PATTERN] [--stats] [--fields hash,author_date,...] [--all]", Description: "List commits reachable from a ref and return current head metadata. Only commits reachable from the ref you name are returned; backup refs appear only when explicitly named via --ref. Defaults to the 5 newest commits; pass --offset to skip newer ones, date/author filters to narrow results, --stats for additions/deletions, --fields to project only the keys you need (smaller responses), or --all / --limit 0 for every reachable commit.", Flags: []string{"--path <repo>", "--ref <ref-or-branch>", "--limit <n>", "--offset <n>", "--date <yyyy-mm-dd>", "--date-range <yyyy-mm-dd..yyyy-mm-dd>", "--since <date>", "--after <date>", "--until <date>", "--before <date>", "--author <pattern>", "--email <pattern>", "--mail <pattern>", "--stats", "--fields <name,name>", "--all", "--json", "--compact"}},
 			{Name: "validate", Usage: "git-backtrack validate --path . --plan plan.json --json", Description: "Validate a rewrite plan and return normalized resolved operations.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact"}},
 			{Name: "apply", Usage: "git-backtrack apply --path . --plan plan.json --json --yes", Description: "Validate then apply a rewrite plan. Requires --yes and creates a backup for real rewrites.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact", "--yes"}},
 			{Name: "backups", Usage: "git-backtrack backups --path . --json", Description: "List all backtrack backup refs in the repository.", Flags: []string{"--path <repo>", "--json", "--compact"}},
@@ -621,7 +638,7 @@ func toolHelp() HelpResponse {
 			},
 		},
 		ResponseShapes: map[string]string{
-			"list":     "{ok, ref, head, branch, total, limit, offset, remaining, truncated, commits[], errors[]}",
+			"list":     "{ok, ref, head, branch, total, limit, offset, remaining, truncated, commits[], errors[]}; with --fields each commit object contains only the requested keys",
 			"validate": "{ok, ref, head, summary{commits_affected, dates_changed, before{min,max}, after{min,max}}, resolved_operations[], warnings[], errors[]}",
 			"apply":    "{ok, ref, head, summary, backup_ref, changed_refs, warnings[], errors[]}",
 			"backups":  "{ok, backups[{name, ref, created_at}], errors[]}",
@@ -644,6 +661,7 @@ func toolHelp() HelpResponse {
 			"invalid_date",
 			"invalid_date_filter",
 			"invalid_date_range",
+			"invalid_field",
 			"invalid_hash",
 			"invalid_adjustment",
 			"list_backups_failed",
@@ -1201,6 +1219,12 @@ func readPlan(path string) (Plan, error) {
 	return plan, nil
 }
 
+// commitSubject returns the first line of a commit message. Shared by the
+// default and projected list responses so both shapes stay identical.
+func commitSubject(message string) string {
+	return strings.Split(message, "\n")[0]
+}
+
 func jsonCommits(commits []gitops.CommitInfo, withStats bool) []Commit {
 	out := make([]Commit, len(commits))
 	for i, commit := range commits {
@@ -1215,7 +1239,7 @@ func jsonCommits(commits []gitops.CommitInfo, withStats bool) []Commit {
 			AuthorName:  commit.AuthorName,
 			AuthorEmail: commit.AuthorEmail,
 			AuthorDate:  commit.AuthorDate.Format(time.RFC3339),
-			Subject:     strings.Split(commit.Message, "\n")[0],
+			Subject:     commitSubject(commit.Message),
 			Message:     commit.Message,
 		}
 		if withStats {
