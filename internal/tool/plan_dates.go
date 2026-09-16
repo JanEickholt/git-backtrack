@@ -47,14 +47,66 @@ func validateDateOrdering(changes []gitops.ForgeChange, commits []gitops.CommitI
 
 	effective := effectiveAuthorDates(changes, commits)
 
-	childParents := make(map[string][]string)
+	// Commits the plan drops or folds disappear from post-rewrite topology;
+	// comparisons must run against the nearest surviving neighbor, not the
+	// removed commit's old date. Fold members resolve to their anchor.
+	removed := make(map[string]bool)
+	foldAnchorOf := make(map[string]string)
+	for _, change := range changes {
+		key := strings.ToLower(change.OriginalHash.String())
+		switch change.Operation {
+		case gitops.ForgeDrop:
+			removed[key] = true
+		case gitops.ForgeCombine:
+			anchor := strings.ToLower(change.CombineAnchor.String())
+			for _, member := range change.CombineGroup {
+				memberKey := strings.ToLower(member.String())
+				if memberKey != anchor {
+					foldAnchorOf[memberKey] = anchor
+				}
+			}
+		}
+	}
+
 	commitParents := make(map[string][]string)
 	for _, commit := range commits {
 		hash := strings.ToLower(commit.Hash.String())
 		for _, parentHash := range commit.Parents {
-			parentKey := strings.ToLower(parentHash.String())
-			childParents[parentKey] = append(childParents[parentKey], hash)
-			commitParents[hash] = append(commitParents[hash], parentKey)
+			commitParents[hash] = append(commitParents[hash], strings.ToLower(parentHash.String()))
+		}
+	}
+
+	// effectiveTopology maps every commit to its POST-rewrite parents: chains
+	// walk through dropped commits, fold members resolve to their anchor.
+	effectiveParent := func(parentKey string) string {
+		for hops := 0; hops <= len(commits); hops++ {
+			if anchor, ok := foldAnchorOf[parentKey]; ok {
+				parentKey = anchor
+				continue
+			}
+			if !removed[parentKey] {
+				return parentKey
+			}
+			parents := commitParents[parentKey]
+			if len(parents) == 0 {
+				return parentKey // dropped root: nothing survives to compare against
+			}
+			parentKey = parents[len(parents)-1]
+		}
+		return parentKey
+	}
+
+	effectiveParents := make(map[string][]string)
+	effectiveChildren := make(map[string][]string)
+	for _, commit := range commits {
+		hash := strings.ToLower(commit.Hash.String())
+		for _, parentKey := range commitParents[hash] {
+			resolved := effectiveParent(parentKey)
+			if resolved == hash {
+				continue // dropped-root edge collapsing onto itself
+			}
+			effectiveParents[hash] = append(effectiveParents[hash], resolved)
+			effectiveChildren[resolved] = append(effectiveChildren[resolved], hash)
 		}
 	}
 
@@ -71,18 +123,31 @@ func validateDateOrdering(changes []gitops.ForgeChange, commits []gitops.CommitI
 
 	for hash := range edits {
 		newDate := effective[hash]
-		for _, parentKey := range commitParents[hash] {
+		for _, parentKey := range dedupe(effectiveParents[hash]) {
 			if newDate.Before(effective[parentKey]) {
 				addWarning("date_before_parent", "edited author_date is earlier than parent commit's post-plan author_date", hash)
 			}
 		}
-		for _, childKey := range childParents[hash] {
+		for _, childKey := range dedupe(effectiveChildren[hash]) {
 			if newDate.After(effective[childKey]) {
 				addWarning("date_after_child", "edited author_date is later than child commit's post-plan author_date", hash)
 			}
 		}
 	}
 	return warnings
+}
+
+func dedupe(values []string) []string {
+	seen := make(map[string]bool, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	return out
 }
 
 type PlanSummary struct {

@@ -182,6 +182,45 @@ func TestDistributeStartDateStableAcrossTimezones(t *testing.T) {
 	}
 }
 
+// Windows are anchored to local wall-clock 09:00; a DST transition inside the
+// schedule must not break monotonicity or window bounds.
+func TestDistributeAcrossDSTTransition(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skip("tzdata unavailable")
+	}
+	// Sat Mar 9 → Mon Mar 11 crosses the US spring-forward on 2024-03-10.
+	saturday := time.Date(2024, 3, 9, 9, 0, 0, 0, loc)
+	commits := distributeCommits(t, 3, saturday)
+	hashes := oldestFirstHashes(commits)
+
+	dates, err := DistributeCommitDates(commits, hashes, DistributeSchedule{
+		Days:        2,
+		PerDayHours: 4,
+		TotalHours:  6,
+		Location:    loc,
+	})
+	if err != nil {
+		t.Fatalf("distribute: %v", err)
+	}
+
+	var previous time.Time
+	for i, hash := range hashes {
+		date := dates[hash].In(loc)
+		if date.Weekday() == time.Sunday {
+			t.Fatalf("commit %d scheduled on Sunday %s", i, date)
+		}
+		hour := float64(date.Hour()) + float64(date.Minute())/60
+		if hour < 9 || hour > 13.01 {
+			t.Fatalf("commit %d at %s outside 09:00-13:00 window", i, date)
+		}
+		if i > 0 && date.Before(previous) {
+			t.Fatalf("commit %d broke monotonicity across DST", i)
+		}
+		previous = date
+	}
+}
+
 func TestDistributeHonorsStartDate(t *testing.T) {
 	old := time.Date(2023, 12, 1, 9, 0, 0, 0, time.UTC)
 	commits := distributeCommits(t, 2, old)

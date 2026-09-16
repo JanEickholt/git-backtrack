@@ -159,6 +159,90 @@ func TestValidateReportsBeforeAfterSummary(t *testing.T) {
 	}
 }
 
+// A drop between two surviving commits must not compare the edited commit
+// against the REMOVED commit's old date: post-rewrite, C's parent is A.
+func TestValidateIgnoresDroppedParentOldDate(t *testing.T) {
+	dir, hashes, head := buildDatedRepo(t)
+	// hashes[0]=A Jan01, hashes[1]=B Jan02, hashes[2]=C Jan03 (oldest first)
+	planPath := writePlan(t, dir, Plan{
+		Version:      1,
+		Ref:          "refs/heads/main",
+		ExpectedHead: head,
+		Operations: []PlanOperation{
+			{Op: "drop", Hash: hashes[1][:7]},
+			{Op: "edit", Hash: hashes[2][:7], AuthorDate: stringPtr("2024-01-01T12:00:00Z")},
+		},
+	})
+
+	response := runValidateResponse(t, dir, planPath)
+	if !response.OK {
+		t.Fatalf("response not ok: %+v", response.Errors)
+	}
+	for _, warning := range response.Warnings {
+		if warning.Code == "date_before_parent" {
+			t.Fatalf("false positive against dropped commit's old date: %+v", warning)
+		}
+	}
+}
+
+// Remapping must not lose genuine inversions: moving C before surviving
+// grandparent A still warns.
+func TestValidateStillWarnsPastDroppedParent(t *testing.T) {
+	dir, hashes, head := buildDatedRepo(t)
+	planPath := writePlan(t, dir, Plan{
+		Version:      1,
+		Ref:          "refs/heads/main",
+		ExpectedHead: head,
+		Operations: []PlanOperation{
+			{Op: "drop", Hash: hashes[1][:7]},
+			{Op: "edit", Hash: hashes[2][:7], AuthorDate: stringPtr("2023-12-15T12:00:00Z")},
+		},
+	})
+
+	response := runValidateResponse(t, dir, planPath)
+	if !response.OK {
+		t.Fatalf("response not ok: %+v", response.Errors)
+	}
+	found := false
+	for _, warning := range response.Warnings {
+		if warning.Code == "date_before_parent" && warning.Hash == hashes[2] {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing date_before_parent via remapped parent: %+v", response.Warnings)
+	}
+}
+
+// Explicitly setting committer_date equal to author_date recreates the
+// uniform-equality fingerprint; it must surface as an informational warning.
+func TestValidateWarnsOnExplicitDateFusion(t *testing.T) {
+	dir, hashes, head := buildDatedRepo(t)
+
+	planPath := writePlan(t, dir, Plan{
+		Version:      1,
+		Ref:          "refs/heads/main",
+		ExpectedHead: head,
+		Operations: []PlanOperation{
+			{Op: "edit", Hash: hashes[0][:7], AuthorDate: stringPtr("2024-06-01T10:00:00Z"), CommitterDate: stringPtr("2024-06-01T10:00:00Z")},
+		},
+	})
+
+	response := runValidateResponse(t, dir, planPath)
+	if !response.OK {
+		t.Fatalf("response not ok: %+v", response.Errors)
+	}
+	found := false
+	for _, warning := range response.Warnings {
+		if warning.Code == "committer_matches_author" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing committer_matches_author warning: %+v", response.Warnings)
+	}
+}
+
 // apply without --yes must still surface the summary so a human can check the
 // planned delta before confirming.
 func TestApplyWithoutYesReportsSummary(t *testing.T) {

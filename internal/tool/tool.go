@@ -699,6 +699,7 @@ func toolHelp() HelpResponse {
 		WarningCodes: []string{
 			"date_after_child",
 			"date_before_parent",
+			"committer_matches_author",
 			"empty_edit",
 		},
 		SafetyNotes: []string{
@@ -1034,6 +1035,14 @@ func editChange(hash string, op PlanOperation) (gitops.ForgeChange, *Warning, *E
 	}
 	if !change.HasChanges() {
 		warning := Warning{Code: "empty_edit", Message: "edit operation does not change any fields", Hash: hash}
+		return change, &warning, nil
+	}
+	if change.NewDate != nil && change.NewCommitterDate != nil && change.NewDate.Equal(*change.NewCommitterDate) {
+		warning := Warning{
+			Code:    "committer_matches_author",
+			Message: "explicit committer_date equals author_date; the rewritten commit will carry identical author and committer dates, which real histories rarely do",
+			Hash:    hash,
+		}
 		return change, &warning, nil
 	}
 	return change, nil, nil
