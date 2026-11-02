@@ -12,6 +12,14 @@ what triggers the upgrade.
 | Committer-axis ordering validation | Ordering warnings are author-date-only. Auto offsets are bounded (≤150s) so noise is minimal; explicit committer dates are unvalidated. | Users set explicit far-future/past committer dates |
 | Old-vs-new delta reporting | Summary shows before→after spans over date-changed commits; per-commit deltas would add response bulk for rare need. | Someone asks for per-commit diff output |
 
+## Signing
+
+| Item | Notes | Upgrade trigger |
+|------|-------|-----------------|
+| TUI `--allow-unsigned` | Tool mode can opt into leaving keyless authors unsigned; the TUI only shows the `signing_failed` error. Workaround: `auth set --gpg-key` for the author or a local `commit.gpgsign=false`. | TUI-first user rewrites other authors with global signing on |
+| Remove an auth entry entirely | Clearing every field keeps the `git-backtrack-mail-<hex>.email` key, so `auth list` still shows the email. Workaround: `git config [--global] --remove-section git-backtrack-mail-<hex>`. | Someone asks for `auth remove` |
+| Backup ref on failed apply | A failed apply (for example `signing_failed`) still leaves its backup ref behind. Harmless, but backups accumulate. | Backup list gets noisy |
+
 ## TUI parity
 
 | Item | Notes | Upgrade trigger |

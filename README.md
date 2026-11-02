@@ -53,13 +53,24 @@ Store GitHub/GitLab tokens and a GPG private signing key per author email in Git
 ```sh
 git-backtrack auth set --email alice@example.com --github-token ghp_xxx --gitlab-token glpat_xxx --gpg-private-key ~/.gnupg/alice.asc
 git-backtrack auth set --email work@example.com --gpg-private-key ~/work.asc --local
+git-backtrack auth set --email me@uni.example --gpg-key 7C9E9A32A8D5C439   # key already in your gpg keyring
 git-backtrack auth list
-git-backtrack auth get --email alice@example.com --show-tokens
+git-backtrack auth get --email alice@example.com --show-tokens   # prints secrets in plaintext
 ```
 
 Global Git config is used by default (`--global` is accepted for compatibility). Add `--local` to store entries only in the current repository. The TUI Settings screen also includes an Auth keys submenu for editing GitHub token, GitLab token, and importing a GPG private key per email. The key material is stored encoded, not encrypted, in Git config — anyone who can read this machine's Git config can recover it, so treat these entries as secrets and never commit them. `auth set` prints this warning on every store; auth output shows only the derived fingerprint/status otherwise. During rewrites, a configured per-email GPG private key overrides the default `user.signingkey` when signing commits for that email.
 
-Rewrites now sign commits automatically when a per-email GPG (or SSH) key is configured for the commit author's email, even if global `commit.gpgsign` is not set to `true`. Commits authored by emails without a configured key remain unsigned unless `commit.gpgsign=true` is set globally. This keeps the no-sign default while letting opted-in accounts produce signed history without extra flags.
+`--gpg-key KEYID` maps an email to a key that already lives in your gpg keyring and stores only the id, so prefer it over `--gpg-private-key`. `--show-tokens` prints full tokens; avoid it in shared terminals, logs and agent transcripts.
+
+### How rewritten commits are signed
+
+Every commit a rewrite creates (edited, replayed, folded, or recreated descendant) is re-signed. Git config is read through `git config`, so all scopes, includes and `GIT_CONFIG_*` overrides apply and a local `commit.gpgsign=false` beats a global `true`. For each commit the key is chosen in this order:
+
+1. A per-email key from `auth set` for the commit's author email (used even when `commit.gpgsign` is off).
+2. If `commit.gpgsign=true`: the default `user.signingkey` (honoring `gpg.format` and `gpg.program`), but only when the author email is `user.email`, a UID of that GPG key, or the commit keeps its author and was already signed by that key. The default key is never attached to someone else's commits.
+3. Otherwise the commit stays unsigned.
+
+If signing is required and no key fits, or gpg/ssh-keygen fails, the rewrite aborts with `signing_failed` before any ref moves (the backup ref is still created). `apply --allow-unsigned` instead leaves those commits unsigned and lists them as `unsigned_commit` warnings. Verify after a rewrite with `git log --format='%h %G? %s' <base>..HEAD` (expect `G`).
 
 After applying rewrites in the TUI, the result screen lists configured accounts with GitHub or GitLab tokens so you can push the rewritten branch directly instead of pushing manually.
 
@@ -155,6 +166,7 @@ Hashes may be full 40-character hashes or unambiguous hex prefixes of at least 7
 - `date_before_parent` — an edited `author_date` is earlier than the parent commit's post-plan `author_date`.
 - `date_after_child` — an edited `author_date` is later than a child commit's post-plan `author_date`.
 - `empty_edit` — an `edit` operation did not change any fields.
+- `unsigned_commit` (apply only, with `--allow-unsigned`): a rewritten commit was left unsigned because no key exists for its author.
 
 ## Author and committer dates
 
@@ -162,6 +174,6 @@ Rewrites never write identical author and committer dates. When a plan changes a
 
 ## Safety
 
-History rewrites are only applied after validation. `apply` requires explicit confirmation, checks the expected head, and creates a backup ref before changing history.
+History rewrites are only applied after validation. `apply` requires explicit confirmation, checks the expected head, and creates a backup ref (`refs/backtrack-backup/<timestamp>`, with a `-NN` suffix if two land in the same second) before changing history. The `apply` response reports `head` (the tip before the rewrite) and `new_head` (the tip after it). Drops, folds and restores update the index and working tree like `git checkout`; uncommitted changes that conflict with the new tree abort the operation before anything moves.
 
 Deferred improvements and known limitations are tracked in [FOLLOWUPS.md](FOLLOWUPS.md).
