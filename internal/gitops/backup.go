@@ -26,9 +26,36 @@ func (hr *HistoryRewriter) CreateBackup(refName string) (string, error) {
 	return backupRefName, nil
 }
 
+// uniqueBackupPrefix returns refs/backtrack-backup/<timestamp>, adding a
+// -NN suffix when a backup with that name already exists, so two rewrites in
+// the same second never overwrite each other's backup.
+func (hr *HistoryRewriter) uniqueBackupPrefix() (string, error) {
+	base := "refs/backtrack-backup/" + time.Now().Format("20060102-150405")
+	existing, err := hr.ListBackups()
+	if err != nil {
+		return "", err
+	}
+	taken := make(map[string]bool, len(existing))
+	for _, backup := range existing {
+		taken[backup] = true
+	}
+	if !taken[base] {
+		return base, nil
+	}
+	for i := 2; i < 100; i++ {
+		candidate := fmt.Sprintf("%s-%02d", base, i)
+		if !taken[candidate] {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("too many backups created at %s", base)
+}
+
 func (hr *HistoryRewriter) CreateFullBackup() (string, error) {
-	timestamp := time.Now().Format("20060102-150405")
-	backupPrefix := fmt.Sprintf("refs/backtrack-backup/%s", timestamp)
+	backupPrefix, err := hr.uniqueBackupPrefix()
+	if err != nil {
+		return "", fmt.Errorf("failed to choose backup name: %w", err)
+	}
 
 	branches, err := hr.repo.ListBranches()
 	if err != nil {
@@ -67,7 +94,7 @@ func (hr *HistoryRewriter) RestoreFromBackup(backupPrefix string) ([]string, err
 
 	if err := refs.ForEach(func(ref *plumbing.Reference) error {
 		name := ref.Name().String()
-		if len(name) > len(backupPrefix) && name[:len(backupPrefix)] == backupPrefix {
+		if strings.HasPrefix(name, backupPrefix+"/") {
 			branchName := name[len(backupPrefix)+1:]
 			originalName := plumbing.ReferenceName("refs/heads/" + branchName)
 			if _, exists := restoreRefs[originalName]; !exists {
