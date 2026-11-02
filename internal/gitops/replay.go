@@ -143,7 +143,13 @@ func (hr *HistoryRewriter) applyChangesWithDrop(changes []ForgeChange, signer *c
 		result.ChangedRefs[commit.Hash] = currentHash
 	}
 
+	// Move the checked-out index and working tree first: if local changes
+	// conflict, nothing has been rewritten yet.
+	if err := hr.syncWorktree(head.Hash(), currentHash); err != nil {
+		return nil, err
+	}
 	if err := hr.runGit(hr.repo.path, "update-ref", head.Name().String(), currentHash.String(), head.Hash().String()); err != nil {
+		_ = hr.syncWorktree(currentHash, head.Hash())
 		return nil, fmt.Errorf("failed to update %s: %w", head.Name().Short(), err)
 	}
 	if err := hr.repo.Reload(); err != nil {

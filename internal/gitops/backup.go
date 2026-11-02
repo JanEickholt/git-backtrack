@@ -107,6 +107,16 @@ func (hr *HistoryRewriter) RestoreFromBackup(backupPrefix string) ([]string, err
 		return nil, err
 	}
 
+	// Bring the checked-out branch's index and working tree along before any
+	// ref moves, so a conflict with local changes leaves everything intact.
+	if head, err := hr.repo.repo.Head(); err == nil && head.Name().IsBranch() {
+		if target, ok := restoreRefs[head.Name()]; ok {
+			if err := hr.syncWorktree(head.Hash(), target); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	restored := make([]string, 0, len(restoreOrder))
 	for refName, hash := range restoreRefs {
 		newRef := plumbing.NewHashReference(refName, hash)
