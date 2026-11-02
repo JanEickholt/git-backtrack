@@ -96,9 +96,12 @@ type ValidateResponse struct {
 }
 
 type ApplyResponse struct {
-	OK          bool              `json:"ok"`
-	Ref         string            `json:"ref,omitempty"`
-	Head        string            `json:"head,omitempty"`
+	OK   bool   `json:"ok"`
+	Ref  string `json:"ref,omitempty"`
+	Head string `json:"head,omitempty"`
+	// NewHead is the branch tip after a successful rewrite; Head stays the
+	// pre-rewrite tip (the plan's expected_head).
+	NewHead     string            `json:"new_head,omitempty"`
 	Summary     *PlanSummary      `json:"summary,omitempty"`
 	BackupRef   string            `json:"backup_ref,omitempty"`
 	ChangedRefs map[string]string `json:"changed_refs,omitempty"`
@@ -472,6 +475,7 @@ func runApply(args []string, stdout io.Writer, stderr io.Writer) int {
 	repoPath := fs.String("path", ".", "path to git repository")
 	planPath := fs.String("plan", "", "path to JSON plan")
 	yes := fs.Bool("yes", false, "apply the history rewrite")
+	allowUnsigned := fs.Bool("allow-unsigned", false, "leave commits unsigned when commit.gpgsign is on but no key exists for their author")
 	_ = fs.Bool("json", true, "emit JSON")
 	compact := fs.Bool("compact", false, "emit JSON on a single line")
 	if err := fs.Parse(args); err != nil {
@@ -489,7 +493,7 @@ func runApply(args []string, stdout io.Writer, stderr io.Writer) int {
 		return 1
 	}
 	if len(result.changes) == 0 {
-		writeJSON(stdout, ApplyResponse{OK: true, Ref: result.ref, Head: result.head, Summary: result.summary, ChangedRefs: map[string]string{}, Warnings: result.warnings}, *compact)
+		writeJSON(stdout, ApplyResponse{OK: true, Ref: result.ref, Head: result.head, NewHead: result.head, Summary: result.summary, ChangedRefs: map[string]string{}, Warnings: result.warnings}, *compact)
 		return 0
 	}
 
@@ -504,6 +508,7 @@ func runApply(args []string, stdout io.Writer, stderr io.Writer) int {
 	}
 
 	rewriter := gitops.NewHistoryRewriter(repo)
+	rewriter.AllowUnsigned = *allowUnsigned
 	backupRef, err := rewriter.CreateFullBackup()
 	if err != nil {
 		writeJSON(stdout, ApplyResponse{OK: false, Ref: result.ref, Head: result.head, Warnings: result.warnings, Errors: []Error{errorObject("backup_failed", err.Error())}}, *compact)
@@ -511,11 +516,24 @@ func runApply(args []string, stdout io.Writer, stderr io.Writer) int {
 	}
 	rewriteResult, err := rewriter.ApplyChanges(result.changes)
 	if err != nil {
-		writeJSON(stdout, ApplyResponse{OK: false, Ref: result.ref, Head: result.head, BackupRef: backupRef, Warnings: result.warnings, Errors: []Error{errorObject("apply_failed", err.Error())}}, *compact)
+		code := "apply_failed"
+		var sigErr *gitops.SigningError
+		if errors.As(err, &sigErr) {
+			code = "signing_failed"
+		}
+		writeJSON(stdout, ApplyResponse{OK: false, Ref: result.ref, Head: result.head, BackupRef: backupRef, Warnings: result.warnings, Errors: []Error{errorObject(code, err.Error())}}, *compact)
 		return 1
 	}
 
-	writeJSON(stdout, ApplyResponse{OK: true, Ref: result.ref, Head: result.head, Summary: result.summary, BackupRef: backupRef, ChangedRefs: changedRefsJSON(rewriteResult.ChangedRefs), Warnings: result.warnings}, *compact)
+	newHead := result.head
+	if current, err := repo.GetHead(); err == nil {
+		newHead = strings.ToLower(current.Hash().String())
+	}
+	warnings := result.warnings
+	for _, hash := range rewriteResult.Unsigned {
+		warnings = append(warnings, Warning{Code: "unsigned_commit", Message: "commit.gpgsign is on but no key exists for this author; commit left unsigned (--allow-unsigned)", Hash: strings.ToLower(hash.String())})
+	}
+	writeJSON(stdout, ApplyResponse{OK: true, Ref: result.ref, Head: result.head, NewHead: newHead, Summary: result.summary, BackupRef: backupRef, ChangedRefs: changedRefsJSON(rewriteResult.ChangedRefs), Warnings: warnings}, *compact)
 	return 0
 }
 
@@ -613,7 +631,7 @@ func toolHelp() HelpResponse {
 			{Name: "help", Usage: "git-backtrack help --json", Description: "Print this machine-readable tool contract.", Flags: []string{"--json", "--compact"}},
 			{Name: "list", Usage: "git-backtrack list --path . --json [--ref main] [--limit N] [--offset N] [--date YYYY-MM-DD] [--date-range YYYY-MM-DD..YYYY-MM-DD] [--author PATTERN] [--email PATTERN] [--stats] [--fields hash,author_date,...] [--all]", Description: "List commits reachable from a ref and return current head metadata. Only commits reachable from the ref you name are returned; backup refs appear only when explicitly named via --ref. Defaults to the 5 newest commits; pass --offset to skip newer ones, date/author filters to narrow results, --stats for additions/deletions, --fields to project only the keys you need (smaller responses), or --all / --limit 0 for every reachable commit.", Flags: []string{"--path <repo>", "--ref <ref-or-branch>", "--limit <n>", "--offset <n>", "--date <yyyy-mm-dd>", "--date-range <yyyy-mm-dd..yyyy-mm-dd>", "--since <date>", "--after <date>", "--until <date>", "--before <date>", "--author <pattern>", "--email <pattern>", "--mail <pattern>", "--stats", "--fields <name,name>", "--all", "--json", "--compact"}},
 			{Name: "validate", Usage: "git-backtrack validate --path . --plan plan.json --json", Description: "Validate a rewrite plan and return normalized resolved operations.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact"}},
-			{Name: "apply", Usage: "git-backtrack apply --path . --plan plan.json --json --yes", Description: "Validate then apply a rewrite plan. Requires --yes and creates a backup for real rewrites.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact", "--yes"}},
+			{Name: "apply", Usage: "git-backtrack apply --path . --plan plan.json --json --yes [--allow-unsigned]", Description: "Validate then apply a rewrite plan. Requires --yes and creates a backup for real rewrites. Rewritten commits are signed per git config (commit.gpgsign, user.signingkey, gpg.format) or per-email keys from `git-backtrack auth set`; if a required signature cannot be made, apply fails with signing_failed and no ref moves. --allow-unsigned instead leaves commits whose author has no key unsigned and reports them as unsigned_commit warnings.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact", "--yes", "--allow-unsigned"}},
 			{Name: "backups", Usage: "git-backtrack backups --path . --json", Description: "List all backtrack backup refs in the repository.", Flags: []string{"--path <repo>", "--json", "--compact"}},
 			{Name: "restore", Usage: "git-backtrack restore --path . --json --yes [--backup <name-or-ref>] [--ref <branch>]", Description: "Restore branch refs from a backup. Requires --yes. Defaults to the latest backup when --backup is omitted.", Flags: []string{"--path <repo>", "--json", "--compact", "--yes", "--backup <name-or-ref>", "--ref <branch>"}},
 		},
@@ -650,7 +668,7 @@ func toolHelp() HelpResponse {
 		ResponseShapes: map[string]string{
 			"list":     "{ok, ref, head, branch, total, limit, offset, remaining, truncated, commits[], errors[]}; with --fields each commit object contains only the requested keys",
 			"validate": "{ok, ref, head, summary{commits_affected, dates_changed, before{min,max}, after{min,max}}, resolved_operations[], warnings[], errors[]}",
-			"apply":    "{ok, ref, head, summary, backup_ref, changed_refs, warnings[], errors[]}",
+			"apply":    "{ok, ref, head (pre-rewrite tip), new_head (tip after rewrite), summary, backup_ref, changed_refs{old_hash: new_hash}, warnings[], errors[]}",
 			"backups":  "{ok, backups[{name, ref, created_at}], errors[]}",
 			"restore":  "{ok, backup_ref, restored_refs[], warnings[], errors[]}",
 		},
@@ -661,6 +679,7 @@ func toolHelp() HelpResponse {
 			"backup_failed",
 			"backup_not_found",
 			"confirmation_required",
+			"count_commits_failed",
 			"duplicate_operation",
 			"expected_head_mismatch",
 			"fold_anchor_not_in_group",
@@ -680,6 +699,7 @@ func toolHelp() HelpResponse {
 			"invalid_per_day_hours",
 			"invalid_start_date",
 			"invalid_total_hours",
+			"list_commits_failed",
 			"list_backups_failed",
 			"merge_replay_unsupported",
 			"missing_expected_head",
@@ -687,11 +707,14 @@ func toolHelp() HelpResponse {
 			"missing_plan",
 			"missing_ref",
 			"no_backups_found",
+			"open_repository_failed",
+			"read_plan_failed",
 			"ref_not_checked_out",
 			"resolve_ref_failed",
 			"restore_failed",
 			"root_replay_unsupported",
 			"schedule_capacity_exceeded",
+			"signing_failed",
 			"smart_adjust_requires_multiple_commits",
 			"unknown_operation",
 			"unsupported_plan_version",
@@ -701,6 +724,7 @@ func toolHelp() HelpResponse {
 			"date_before_parent",
 			"committer_matches_author",
 			"empty_edit",
+			"unsigned_commit",
 		},
 		SafetyNotes: []string{
 			"apply refuses to run without --yes.",
@@ -709,6 +733,8 @@ func toolHelp() HelpResponse {
 			"apply creates refs/backtrack-backup/* before real rewrites.",
 			"restore refuses to run without --yes.",
 			"No-op plans return ok without creating a backup.",
+			"Rewritten commits are re-signed: per-email key first, else user.signingkey when commit.gpgsign is on (only for user.email or the key's own UIDs). A required signature that cannot be produced aborts apply with signing_failed before any ref moves.",
+			"After apply, verify signatures with: git log --format='%h %G? %s' <old_base>..HEAD (expect G).",
 			"Date-ordering warnings compare resolved post-plan dates; commits dropped or folded by the same plan are compared using their pre-rewrite dates.",
 			"Rewrites that change an author date without committer_date set the committer date 60-150s after the author date (deterministic per commit), so author and committer dates never come out identical.",
 		},
@@ -1423,7 +1449,11 @@ func backupEntries(backups []string) []BackupEntry {
 	for _, backup := range backups {
 		name := strings.TrimPrefix(backup, backupRefPrefix)
 		entry := BackupEntry{Name: name, Ref: backup}
-		if parsed, err := time.Parse("20060102-150405", name); err == nil {
+		stamp := name
+		if len(stamp) > len("20060102-150405") {
+			stamp = stamp[:len("20060102-150405")]
+		}
+		if parsed, err := time.ParseInLocation("20060102-150405", stamp, time.Local); err == nil {
 			entry.CreatedAt = parsed.UTC().Format(time.RFC3339)
 		}
 		entries = append(entries, entry)
