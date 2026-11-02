@@ -1,11 +1,14 @@
 PREFIX ?= $(HOME)/.local
+COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS := -X main.commit=$(COMMIT) -X main.date=$(DATE)
 
 all:
-	go build -o git-backtrack ./cmd/git-backtrack
+	go build -ldflags "$(LDFLAGS)" -o git-backtrack ./cmd/git-backtrack
 
-install:
+install: all
 	mkdir -p $(PREFIX)/bin
-	go build -o $(PREFIX)/bin/git-backtrack ./cmd/git-backtrack
+	install -m 755 git-backtrack $(PREFIX)/bin/git-backtrack
 
 uninstall:
 	rm -f $(PREFIX)/bin/git-backtrack
