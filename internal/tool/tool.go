@@ -593,6 +593,13 @@ func runRestore(args []string, stdout io.Writer, stderr io.Writer) int {
 		writeJSON(stdout, RestoreResponse{OK: false, Errors: []Error{errorObject(backupErr.code, backupErr.message)}}, *compact)
 		return 1
 	}
+	if *refArg != "" {
+		branches, err := repo.ListBranches()
+		if err != nil || !containsString(branches, *refArg) {
+			writeJSON(stdout, RestoreResponse{OK: false, BackupRef: backupPrefix, Errors: []Error{errorObject("ref_not_checked_out", fmt.Sprintf("branch %q does not exist; nothing was restored", *refArg))}}, *compact)
+			return 1
+		}
+	}
 
 	restoredRefs, err := rewriter.RestoreFromBackup(backupPrefix)
 	if err != nil {
