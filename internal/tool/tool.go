@@ -1209,7 +1209,7 @@ func validateReplayLimits(changes []gitops.ForgeChange, commits []gitops.CommitI
 		errorsOut = append(errorsOut, Error{Code: "root_replay_unsupported", Message: "dropping or folding from the root commit is not supported", Hash: oldestFirst[oldestIndex].Hash.String()})
 	}
 	for _, commit := range oldestFirst[oldestIndex:] {
-		if len(commit.Parents) != 1 {
+		if len(commit.Parents) > 1 {
 			errorsOut = append(errorsOut, Error{Code: "merge_replay_unsupported", Message: "dropping or folding across merge commits is not supported", Hash: commit.Hash.String()})
 		}
 	}
