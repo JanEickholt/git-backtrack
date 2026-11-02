@@ -121,7 +121,8 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 		email := fs.String("email", "", "email address to attach credentials to")
 		githubToken := fs.String("github-token", "", "GitHub auth token for the email")
 		gitlabToken := fs.String("gitlab-token", "", "GitLab auth token for the email")
-		gpgPrivateKey := fs.String("gpg-private-key", "", "GPG private key file for the email")
+		gpgPrivateKey := fs.String("gpg-private-key", "", "GPG private key file for the email (copied into git config)")
+		gpgKey := fs.String("gpg-key", "", "GPG key id/fingerprint already in your keyring to sign this email's commits (nothing secret is stored)")
 		sshPrivateKey := fs.String("ssh-private-key", "", "SSH private key file for the email")
 		global := fs.Bool("global", true, "store in global git config (default)")
 		local := fs.Bool("local", false, "store in local repository config instead of global config")
@@ -167,6 +168,19 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 			cfg.GPGKeyID = keyID
 			cfg.GPGKey = ""
 		}
+		if provided["gpg-key"] {
+			if provided["gpg-private-key"] && strings.TrimSpace(*gpgPrivateKey) != "" && strings.TrimSpace(*gpgKey) != "" {
+				fmt.Fprintln(stderr, "Error: use either --gpg-key or --gpg-private-key, not both")
+				return 2
+			}
+			cfg.GPGKey = strings.TrimSpace(*gpgKey)
+			if cfg.GPGKey != "" {
+				cfg.GPGPrivateKey = ""
+				cfg.GPGFingerprint = ""
+				cfg.GPGKeyID = ""
+				cfg.GPGPrivateKeyPath = ""
+			}
+		}
 		if provided["ssh-private-key"] && strings.TrimSpace(*sshPrivateKey) == "" {
 			cfg.SSHPrivateKey = ""
 		}
@@ -195,7 +209,7 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 		fs.SetOutput(stderr)
 		path := fs.String("path", ".", "path to git repository")
 		email := fs.String("email", "", "email address to read credentials for")
-		showTokens := fs.Bool("show-tokens", false, "print full token values")
+		showTokens := fs.Bool("show-tokens", false, "print full token values (SECRET: prints plaintext tokens)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
@@ -204,6 +218,7 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 			fmt.Fprintf(stderr, "Error opening repository: %v\n", err)
 			return 1
 		}
+		warnShowTokens(stderr, *showTokens)
 		cfg, err := repo.GetMailAuthConfig(*email)
 		if err != nil {
 			fmt.Fprintf(stderr, "Error reading auth config: %v\n", err)
@@ -216,7 +231,7 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 		fs := flag.NewFlagSet("auth list", flag.ContinueOnError)
 		fs.SetOutput(stderr)
 		path := fs.String("path", ".", "path to git repository")
-		showTokens := fs.Bool("show-tokens", false, "print full token values")
+		showTokens := fs.Bool("show-tokens", false, "print full token values (SECRET: prints plaintext tokens)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
@@ -225,6 +240,7 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 			fmt.Fprintf(stderr, "Error opening repository: %v\n", err)
 			return 1
 		}
+		warnShowTokens(stderr, *showTokens)
 		configs, err := repo.ListMailAuthConfigs()
 		if err != nil {
 			fmt.Fprintf(stderr, "Error listing auth configs: %v\n", err)
@@ -252,9 +268,24 @@ func providedFlags(fs *flag.FlagSet) map[string]bool {
 
 func printAuthUsage(out *os.File) {
 	fmt.Fprintln(out, `Usage:
-  git-backtrack auth set --email EMAIL [--github-token TOKEN] [--gitlab-token TOKEN] [--gpg-private-key PATH] [--ssh-private-key PATH] [--global] [--local] [--path PATH]
+  git-backtrack auth set --email EMAIL [--github-token TOKEN] [--gitlab-token TOKEN] [--gpg-key KEYID | --gpg-private-key PATH] [--ssh-private-key PATH] [--global] [--local] [--path PATH]
   git-backtrack auth get --email EMAIL [--show-tokens] [--path PATH]
-  git-backtrack auth list [--show-tokens] [--path PATH]`)
+  git-backtrack auth list [--show-tokens] [--path PATH]
+
+Signing: rewritten commits by EMAIL are signed with the per-email key.
+  --gpg-key KEYID          use a key already in your gpg keyring (recommended; stores only the id)
+  --gpg-private-key PATH   copy an exported private key into git config (encoded, NOT encrypted)
+Pass an empty value (e.g. --gpg-key "") to remove a setting.
+
+Warning: --show-tokens prints full secret tokens in plaintext. Do not use it
+in shared terminals, logs, CI output or agent transcripts; the default output
+masks tokens to their last 4 characters.`)
+}
+
+func warnShowTokens(stderr *os.File, show bool) {
+	if show {
+		fmt.Fprintln(stderr, "warning: --show-tokens prints secrets in plaintext")
+	}
 }
 
 func printMailAuth(out *os.File, cfg gitops.MailAuthConfig, showTokens bool) {
