@@ -26,7 +26,7 @@ func hasReplayOperation(changes []ForgeChange) bool {
 	return false
 }
 
-func (hr *HistoryRewriter) applyChangesWithDrop(changes []ForgeChange) (*RewriteResult, error) {
+func (hr *HistoryRewriter) applyChangesWithDrop(changes []ForgeChange, signer *commitSigner) (*RewriteResult, error) {
 	result := &RewriteResult{
 		ChangedRefs: make(map[plumbing.Hash]plumbing.Hash),
 	}
@@ -105,22 +105,12 @@ func (hr *HistoryRewriter) applyChangesWithDrop(changes []ForgeChange) (*Rewrite
 			if anchorCommit == nil {
 				anchorCommit = commit
 			}
-			combineUseSigning, _, _ := hr.repo.ShouldSignForAuthor(anchorCommit.Author.Email)
-			if err := hr.replayCombinedCommit(tmpDir, group, commitByHash, change, hasChange, combineUseSigning); err != nil {
+			if err := hr.replayCombinedCommit(tmpDir, group, commitByHash, change, hasChange); err != nil {
 				return nil, err
 			}
-
-			newHashStr, err := hr.gitOutput(tmpDir, "rev-parse", "HEAD")
+			currentHash, err = hr.signReplayHead(tmpDir, signer, result, group.Anchor)
 			if err != nil {
 				return nil, err
-			}
-			currentHash = plumbing.NewHash(strings.TrimSpace(newHashStr))
-			if combineUseSigning {
-				signedHash, err := hr.signReplayCommit(tmpDir, currentHash)
-				if err != nil {
-					return nil, err
-				}
-				currentHash = signedHash
 			}
 			for _, hash := range group.Hashes {
 				result.ChangedRefs[hash] = currentHash
@@ -133,7 +123,6 @@ func (hr *HistoryRewriter) applyChangesWithDrop(changes []ForgeChange) (*Rewrite
 			continue
 		}
 
-		replayUseSigning, _, _ := hr.repo.ShouldSignForAuthor(commit.Author.Email)
 		if err := hr.runGit(tmpDir, "cherry-pick", "--no-commit", commit.Hash.String()); err != nil {
 			return nil, fmt.Errorf("failed to replay commit %s: %w", commit.Hash.String()[:7], err)
 		}
@@ -144,21 +133,12 @@ func (hr *HistoryRewriter) applyChangesWithDrop(changes []ForgeChange) (*Rewrite
 		}
 
 		env := replayCommitEnv(commit, change, hasChange)
-		if err := hr.runGitEnv(tmpDir, env, replayCommitArgs(change, hasChange, messageFile, replayUseSigning)...); err != nil {
+		if err := hr.runGitEnv(tmpDir, env, replayCommitArgs(messageFile)...); err != nil {
 			return nil, fmt.Errorf("failed to create replayed commit %s: %w", commit.Hash.String()[:7], err)
 		}
-
-		newHashStr, err := hr.gitOutput(tmpDir, "rev-parse", "HEAD")
+		currentHash, err = hr.signReplayHead(tmpDir, signer, result, commit.Hash)
 		if err != nil {
 			return nil, err
-		}
-		currentHash = plumbing.NewHash(strings.TrimSpace(newHashStr))
-		if replayUseSigning {
-			signedHash, err := hr.signReplayCommit(tmpDir, currentHash)
-			if err != nil {
-				return nil, err
-			}
-			currentHash = signedHash
 		}
 		result.ChangedRefs[commit.Hash] = currentHash
 	}
@@ -169,6 +149,7 @@ func (hr *HistoryRewriter) applyChangesWithDrop(changes []ForgeChange) (*Rewrite
 	if err := hr.repo.Reload(); err != nil {
 		return nil, err
 	}
+	result.NewHead = currentHash
 
 	return result, nil
 }
@@ -239,7 +220,7 @@ func buildCombineGroups(changes []ForgeChange, commits []*object.Commit) (map[pl
 	return groups, members, nil
 }
 
-func (hr *HistoryRewriter) replayCombinedCommit(dir string, group combineGroup, commitByHash map[plumbing.Hash]*object.Commit, change ForgeChange, hasChange bool, useSigning bool) error {
+func (hr *HistoryRewriter) replayCombinedCommit(dir string, group combineGroup, commitByHash map[plumbing.Hash]*object.Commit, change ForgeChange, hasChange bool) error {
 	groupCommits := make([]*object.Commit, 0, len(group.Hashes))
 	for _, hash := range group.Hashes {
 		commit := commitByHash[hash]
@@ -261,18 +242,25 @@ func (hr *HistoryRewriter) replayCombinedCommit(dir string, group combineGroup, 
 		return err
 	}
 	env := replayCommitEnv(anchorCommit, change, hasChange)
-	if err := hr.runGitEnv(dir, env, replayCommitArgs(change, hasChange, messageFile, useSigning)...); err != nil {
+	if err := hr.runGitEnv(dir, env, replayCommitArgs(messageFile)...); err != nil {
 		return fmt.Errorf("failed to create combined commit %s: %w", group.Leader.String()[:7], err)
 	}
 	return nil
 }
 
-func (hr *HistoryRewriter) signReplayCommit(dir string, commitHash plumbing.Hash) (plumbing.Hash, error) {
+// signReplayHead signs the commit just created in the replay worktree and
+// moves the worktree HEAD to the signed object.
+func (hr *HistoryRewriter) signReplayHead(dir string, signer *commitSigner, result *RewriteResult, original plumbing.Hash) (plumbing.Hash, error) {
+	headStr, err := hr.gitOutput(dir, "rev-parse", "HEAD")
+	if err != nil {
+		return plumbing.ZeroHash, err
+	}
+	commitHash := plumbing.NewHash(strings.TrimSpace(headStr))
 	commit, err := hr.repo.repo.CommitObject(commitHash)
 	if err != nil {
 		return commitHash, err
 	}
-	signedHash, err := hr.repo.SignCommitForAuthor(commitHash, commit.Author.Email)
+	signedHash, err := hr.signRewritten(signer, result, commitHash, commit.Author.Email, original)
 	if err != nil || signedHash == commitHash {
 		return signedHash, err
 	}
@@ -309,12 +297,10 @@ func replayCommitEnv(commit *object.Commit, change ForgeChange, hasChange bool) 
 	)
 }
 
-func replayCommitArgs(change ForgeChange, hasChange bool, messageFile string, noGPGSign bool) []string {
-	args := []string{"commit", "--allow-empty", "-F", messageFile}
-	if noGPGSign || (hasChange && change.NewAuthor != nil) {
-		args = append(args, "--no-gpg-sign")
-	}
-	return args
+// replayCommitArgs never lets git sign: signing is applied afterwards by the
+// commitSigner so one policy covers every rewrite path.
+func replayCommitArgs(messageFile string) []string {
+	return []string{"commit", "--allow-empty", "--no-gpg-sign", "-F", messageFile}
 }
 
 func (hr *HistoryRewriter) writeReplayMessage(dir string, commit *object.Commit, change ForgeChange, hasChange bool) (string, error) {

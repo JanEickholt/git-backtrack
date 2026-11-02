@@ -1,6 +1,7 @@
 package gitops
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -102,11 +103,11 @@ func TestApplyChangesDropRejectsRootCommit(t *testing.T) {
 	}
 }
 
-func TestApplyChangesDateEditForOtherAuthorDoesNotUseDefaultSigningKey(t *testing.T) {
+// With commit.gpgsign on, a commit by an author that has neither a per-email
+// key nor a UID on the default key must fail the rewrite loudly (the default
+// key is never attached to someone else's commit) and leave the branch alone.
+func TestApplyChangesOtherAuthorWithoutKeyFailsLoudly(t *testing.T) {
 	dir := initGitRepo(t)
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "xdg"))
-
 	commitFileAt(t, dir, "file.txt", "content\n", "other author", "2024-01-01T00:00:00Z")
 	targetHash := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
 	gitOutput(t, dir, "config", "user.email", "me@example.com")
@@ -118,7 +119,36 @@ func TestApplyChangesDateEditForOtherAuthorDoesNotUseDefaultSigningKey(t *testin
 		t.Fatalf("open repo: %v", err)
 	}
 	newDate := mustParseTime(t, "2024-02-03T04:05:06Z")
-	result, err := NewHistoryRewriter(repo).ApplyChanges([]ForgeChange{{
+	_, err = NewHistoryRewriter(repo).ApplyChanges([]ForgeChange{{
+		OriginalHash: plumbing.NewHash(targetHash),
+		Operation:    ForgeEdit,
+		NewDate:      &newDate,
+	}})
+	var sigErr *SigningError
+	if !errors.As(err, &sigErr) {
+		t.Fatalf("expected SigningError, got %v", err)
+	}
+	if head := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD")); head != targetHash {
+		t.Fatalf("HEAD moved to %s after failed signing", head)
+	}
+}
+
+func TestApplyChangesAllowUnsignedReportsUnsignedCommits(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFileAt(t, dir, "file.txt", "content\n", "other author", "2024-01-01T00:00:00Z")
+	targetHash := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
+	gitOutput(t, dir, "config", "user.email", "me@example.com")
+	gitOutput(t, dir, "config", "user.signingkey", "DEFAULT")
+	gitOutput(t, dir, "config", "commit.gpgsign", "true")
+
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	newDate := mustParseTime(t, "2024-02-03T04:05:06Z")
+	rewriter := NewHistoryRewriter(repo)
+	rewriter.AllowUnsigned = true
+	result, err := rewriter.ApplyChanges([]ForgeChange{{
 		OriginalHash: plumbing.NewHash(targetHash),
 		Operation:    ForgeEdit,
 		NewDate:      &newDate,
@@ -127,15 +157,41 @@ func TestApplyChangesDateEditForOtherAuthorDoesNotUseDefaultSigningKey(t *testin
 		t.Fatalf("apply changes: %v", err)
 	}
 	newHash := result.ChangedRefs[plumbing.NewHash(targetHash)]
-	if newHash == plumbing.ZeroHash {
-		t.Fatalf("missing changed ref for edited commit")
+	if len(result.Unsigned) != 1 || result.Unsigned[0] != newHash {
+		t.Fatalf("unsigned = %v, want [%s]", result.Unsigned, newHash)
 	}
-	date := strings.TrimSpace(gitOutput(t, dir, "log", "-1", "--format=%aI", newHash.String()))
-	if date != "2024-02-03T04:05:06Z" {
-		t.Fatalf("author date = %q", date)
+	if result.NewHead != newHash {
+		t.Fatalf("new head = %s, want %s", result.NewHead, newHash)
 	}
 	if sig := strings.TrimSpace(gitOutput(t, dir, "log", "-1", "--format=%G?", newHash.String())); sig != "N" {
 		t.Fatalf("signature status = %q, want unsigned", sig)
+	}
+}
+
+// A repository-local commit.gpgsign=false must override a global true.
+func TestApplyChangesLocalGPGSignFalseOverridesGlobal(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFileAt(t, dir, "file.txt", "content\n", "one", "2024-01-01T00:00:00Z")
+	targetHash := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
+	gitOutput(t, dir, "config", "--global", "commit.gpgsign", "true")
+	gitOutput(t, dir, "config", "--global", "user.signingkey", "DEFAULT")
+	gitOutput(t, dir, "config", "commit.gpgsign", "false")
+	t.Cleanup(func() {
+		gitOutputErr(dir, "config", "--global", "--unset", "commit.gpgsign")
+		gitOutputErr(dir, "config", "--global", "--unset", "user.signingkey")
+	})
+
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	newDate := mustParseTime(t, "2024-02-03T04:05:06Z")
+	if _, err := NewHistoryRewriter(repo).ApplyChanges([]ForgeChange{{
+		OriginalHash: plumbing.NewHash(targetHash),
+		Operation:    ForgeEdit,
+		NewDate:      &newDate,
+	}}); err != nil {
+		t.Fatalf("apply changes: %v", err)
 	}
 }
 
@@ -190,15 +246,13 @@ func TestApplyChangesEditAllCommitsPreservesMergeShape(t *testing.T) {
 	}
 }
 
-func TestApplyChangesDropReplaysOtherAuthorWithoutDefaultSigningKey(t *testing.T) {
+func TestApplyChangesDropWithOtherAuthorFailsLoudlyAndKeepsBranch(t *testing.T) {
 	dir := initGitRepo(t)
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "xdg"))
-
 	commitFile(t, dir, "base.txt", "base\n", "base")
 	commitFile(t, dir, "drop.txt", "drop\n", "drop")
 	dropHash := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
 	commitFile(t, dir, "keep.txt", "keep\n", "keep")
+	originalHead := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
 	gitOutput(t, dir, "config", "user.email", "me@example.com")
 	gitOutput(t, dir, "config", "user.signingkey", "DEFAULT")
 	gitOutput(t, dir, "config", "commit.gpgsign", "true")
@@ -207,14 +261,16 @@ func TestApplyChangesDropReplaysOtherAuthorWithoutDefaultSigningKey(t *testing.T
 	if err != nil {
 		t.Fatalf("open repo: %v", err)
 	}
-	if _, err := NewHistoryRewriter(repo).ApplyChanges([]ForgeChange{{
+	_, err = NewHistoryRewriter(repo).ApplyChanges([]ForgeChange{{
 		OriginalHash: plumbing.NewHash(dropHash),
 		Operation:    ForgeDrop,
-	}}); err != nil {
-		t.Fatalf("apply changes: %v", err)
+	}})
+	var sigErr *SigningError
+	if !errors.As(err, &sigErr) {
+		t.Fatalf("expected SigningError, got %v", err)
 	}
-	if log := gitOutput(t, dir, "log", "--format=%s"); strings.Contains(log, "drop") || !strings.Contains(log, "keep") {
-		t.Fatalf("unexpected log after drop:\n%s", log)
+	if head := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD")); head != originalHead {
+		t.Fatalf("HEAD moved to %s after failed signing", head)
 	}
 }
 

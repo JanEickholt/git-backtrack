@@ -9,6 +9,10 @@ import (
 
 type HistoryRewriter struct {
 	repo *Repository
+	// AllowUnsigned lets a rewrite proceed when commit.gpgsign is on but no
+	// key is available for some author; those commits are reported in
+	// RewriteResult.Unsigned instead of failing the rewrite.
+	AllowUnsigned bool
 }
 
 func NewHistoryRewriter(repo *Repository) *HistoryRewriter {
@@ -20,8 +24,14 @@ func (hr *HistoryRewriter) ApplyChanges(changes []ForgeChange) (*RewriteResult, 
 		return &RewriteResult{}, nil
 	}
 
+	signer, err := newCommitSigner(hr.repo, hr.AllowUnsigned)
+	if err != nil {
+		return nil, err
+	}
+	defer signer.close()
+
 	if hasReplayOperation(changes) {
-		return hr.applyChangesWithDrop(changes)
+		return hr.applyChangesWithDrop(changes, signer)
 	}
 
 	result := &RewriteResult{
@@ -54,8 +64,7 @@ func (hr *HistoryRewriter) ApplyChanges(changes []ForgeChange) (*RewriteResult, 
 		if needsForge {
 			newCommit, err = hr.forgeCommit(commit, change, hashMap)
 			if err != nil {
-				result.Errors = append(result.Errors, fmt.Errorf("failed to forge commit %s: %w", commit.Hash.String()[:7], err))
-				continue
+				return nil, fmt.Errorf("failed to forge commit %s: %w", commit.Hash.String()[:7], err)
 			}
 		} else {
 			hasRewrittenParents := false
@@ -69,24 +78,16 @@ func (hr *HistoryRewriter) ApplyChanges(changes []ForgeChange) (*RewriteResult, 
 			if hasRewrittenParents {
 				newCommit, err = hr.recreateCommit(commit, hashMap)
 				if err != nil {
-					result.Errors = append(result.Errors, fmt.Errorf("failed to recreate commit %s: %w", commit.Hash.String()[:7], err))
-					continue
+					return nil, fmt.Errorf("failed to recreate commit %s: %w", commit.Hash.String()[:7], err)
 				}
 			} else {
 				continue
 			}
 		}
 
-		newHash = newCommit.Hash
-
-		shouldSign, _, _ := hr.repo.ShouldSignForAuthor(newCommit.Author.Email)
-		if shouldSign {
-			commitAuthorEmail := newCommit.Author.Email
-			signedHash, err := hr.repo.SignCommitForAuthor(newHash, commitAuthorEmail)
-			if err != nil {
-				return nil, fmt.Errorf("failed to sign commit %s for %s: %w", commit.Hash.String()[:7], commitAuthorEmail, err)
-			}
-			newHash = signedHash
+		newHash, err = hr.signRewritten(signer, result, newCommit.Hash, newCommit.Author.Email, commit.Hash)
+		if err != nil {
+			return nil, err
 		}
 
 		hashMap[commit.Hash] = newHash
@@ -98,6 +99,7 @@ func (hr *HistoryRewriter) ApplyChanges(changes []ForgeChange) (*RewriteResult, 
 		if err := hr.repo.repo.Storer.SetReference(newHeadRef); err != nil {
 			return nil, fmt.Errorf("failed to update HEAD: %w", err)
 		}
+		result.NewHead = newHeadHash
 	}
 
 	branches, err := hr.repo.ListBranches()
@@ -110,12 +112,27 @@ func (hr *HistoryRewriter) ApplyChanges(changes []ForgeChange) (*RewriteResult, 
 			}
 			if newHash, ok := hashMap[ref.Hash()]; ok {
 				newRef := plumbing.NewHashReference(refName, newHash)
-				hr.repo.repo.Storer.SetReference(newRef)
+				if err := hr.repo.repo.Storer.SetReference(newRef); err != nil {
+					return nil, fmt.Errorf("failed to update branch %s: %w", branch, err)
+				}
 			}
 		}
 	}
 
 	return result, nil
+}
+
+// signRewritten signs a freshly written commit according to the signer's
+// policy and records commits left unsigned under AllowUnsigned.
+func (hr *HistoryRewriter) signRewritten(signer *commitSigner, result *RewriteResult, hash plumbing.Hash, authorEmail string, original plumbing.Hash) (plumbing.Hash, error) {
+	signedHash, signed, err := signer.sign(hash, authorEmail, original)
+	if err != nil {
+		return hash, err
+	}
+	if !signed && signer.base.SignCommits {
+		result.Unsigned = append(result.Unsigned, signedHash)
+	}
+	return signedHash, nil
 }
 
 func (hr *HistoryRewriter) forgeCommit(original *object.Commit, change ForgeChange, hashMap map[plumbing.Hash]plumbing.Hash) (*object.Commit, error) {

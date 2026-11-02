@@ -4,113 +4,98 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
-
-	"github.com/go-git/go-git/v5/plumbing"
-	gitconfig "github.com/go-git/go-git/v5/plumbing/format/config"
 )
 
-func readGlobalGitConfig() (*gitconfig.Config, error) {
-	home, err := os.UserHomeDir()
+// gitConfigValue reads one effective config value through the git CLI so the
+// result honors every scope git itself uses (system, global, XDG, local,
+// worktree, include/includeIf and GIT_CONFIG_* overrides). Missing keys
+// return ok=false without error.
+func (r *Repository) gitConfigValue(args ...string) (string, bool, error) {
+	cmd := exec.Command("git", append([]string{"-C", r.path, "config"}, args...)...)
+	cmd.Env = os.Environ()
+	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, err
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
+			return "", false, nil
+		}
+		text := strings.TrimSpace(string(output))
+		if text == "" {
+			return "", false, err
+		}
+		return "", false, fmt.Errorf("git config %s: %s: %w", strings.Join(args, " "), text, err)
 	}
-	f, err := os.Open(filepath.Join(home, ".gitconfig"))
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	cfg := gitconfig.New()
-	if err := gitconfig.NewDecoder(f).Decode(cfg); err != nil {
-		return nil, err
-	}
-	return cfg, nil
+	return strings.TrimRight(string(output), "\r\n"), true, nil
 }
 
 func (r *Repository) GetUserIdentity() (*UserIdentity, error) {
-	type rawCfg struct {
-		cfg *gitconfig.Config
+	name, _, err := r.gitConfigValue("--get", "user.name")
+	if err != nil {
+		return nil, err
 	}
-	var cfgs []rawCfg
-	if localCfg, err := r.repo.Config(); err == nil {
-		cfgs = append(cfgs, rawCfg{localCfg.Raw})
+	email, _, err := r.gitConfigValue("--get", "user.email")
+	if err != nil {
+		return nil, err
 	}
-	if globalCfg, err := readGlobalGitConfig(); err == nil {
-		cfgs = append(cfgs, rawCfg{globalCfg})
-	}
-
-	id := &UserIdentity{}
-	for _, c := range cfgs {
-		if s := c.cfg.Section("user"); s != nil {
-			if id.Name == "" {
-				id.Name = s.Option("name")
-			}
-			if id.Email == "" {
-				id.Email = s.Option("email")
-			}
-		}
-		if id.Name != "" && id.Email != "" {
-			break
-		}
-	}
-	return id, nil
+	return &UserIdentity{Name: name, Email: email}, nil
 }
 
+// GetSigningConfig returns the effective default signing setup from git
+// config: commit.gpgsign, user.signingkey, gpg.format and the signing program.
+// The last scope wins, exactly like git, so a local commit.gpgsign=false
+// overrides a global true.
 func (r *Repository) GetSigningConfig() (*SigningConfig, error) {
 	cfg := &SigningConfig{}
 
-	type rawCfg struct {
-		cfg *gitconfig.Config
+	sign, ok, err := r.gitConfigValue("--type=bool", "--get", "commit.gpgsign")
+	if err != nil {
+		return nil, err
 	}
-	var cfgs []rawCfg
+	cfg.SignCommits = ok && sign == "true"
 
-	if localCfg, err := r.repo.Config(); err == nil {
-		cfgs = append(cfgs, rawCfg{localCfg.Raw})
+	if cfg.SigningKey, _, err = r.gitConfigValue("--get", "user.signingkey"); err != nil {
+		return nil, err
 	}
-	if globalCfg, err := readGlobalGitConfig(); err == nil {
-		cfgs = append(cfgs, rawCfg{globalCfg})
+	format, _, err := r.gitConfigValue("--get", "gpg.format")
+	if err != nil {
+		return nil, err
 	}
-
-	for _, c := range cfgs {
-		if !cfg.SignCommits {
-			if s := c.cfg.Section("commit"); s != nil {
-				if v := s.Option("gpgsign"); v == "true" || v == "1" {
-					cfg.SignCommits = true
-				}
-			}
-		}
-		if cfg.SigningKey == "" {
-			if s := c.cfg.Section("user"); s != nil {
-				if v := s.Option("signingkey"); v != "" {
-					cfg.SigningKey = v
-				}
-			}
-		}
-		if cfg.KeyType == "" {
-			if s := c.cfg.Section("gpg"); s != nil {
-				if v := s.Option("format"); v != "" {
-					cfg.KeyType = v
-				}
-			}
-		}
-	}
-
-	if cfg.KeyType == "" && cfg.SigningKey != "" {
-		if strings.HasPrefix(cfg.SigningKey, "ssh:") ||
-			strings.Contains(cfg.SigningKey, ".pub") ||
-			strings.HasPrefix(cfg.SigningKey, "key::") {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", "openpgp":
+		cfg.KeyType = "gpg"
+		if format == "" && looksLikeSSHKey(cfg.SigningKey) {
 			cfg.KeyType = "ssh"
-		} else {
-			cfg.KeyType = "gpg"
 		}
+	case "ssh":
+		cfg.KeyType = "ssh"
+	default:
+		cfg.KeyType = strings.ToLower(strings.TrimSpace(format))
 	}
 
+	programKeys := []string{"gpg.openpgp.program", "gpg.program"}
+	if cfg.KeyType == "ssh" {
+		programKeys = []string{"gpg.ssh.program"}
+	}
+	for _, key := range programKeys {
+		value, ok, err := r.gitConfigValue("--get", key)
+		if err != nil {
+			return nil, err
+		}
+		if ok && strings.TrimSpace(value) != "" {
+			cfg.Program = strings.TrimSpace(value)
+			break
+		}
+	}
 	return cfg, nil
+}
+
+func looksLikeSSHKey(key string) bool {
+	return strings.HasPrefix(key, "ssh:") || strings.HasPrefix(key, "ssh-") ||
+		strings.HasPrefix(key, "key::") || strings.Contains(key, ".pub")
 }
 
 func normalizeMail(email string) string {
@@ -212,25 +197,10 @@ func parseGPGFingerprint(output string) string {
 }
 
 func (r *Repository) configGet(scope, key string) (string, bool, error) {
-	args := []string{}
-	if scope != "" {
-		args = append(args, scope)
+	if scope == "" {
+		return r.gitConfigValue("--get", key)
 	}
-	args = append(args, "--get", key)
-	cmd := exec.Command("git", append([]string{"-C", r.path, "config"}, args...)...)
-	cmd.Env = os.Environ()
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
-			return "", false, nil
-		}
-		text := strings.TrimSpace(string(output))
-		if text == "" {
-			return "", false, err
-		}
-		return "", false, fmt.Errorf("git config --get %s: %s: %w", key, text, err)
-	}
-	return strings.TrimRight(string(output), "\r\n"), true, nil
+	return r.gitConfigValue(scope, "--get", key)
 }
 
 func (r *Repository) configSet(global bool, key, value string) error {
@@ -315,6 +285,8 @@ func (r *Repository) SetMailAuthConfig(cfg MailAuthConfig, global bool) error {
 		if err := r.configUnset(global, mailAuthKey(cfg.Email, "pgp-key")); err != nil {
 			return err
 		}
+	} else if err := r.configSet(global, mailAuthKey(cfg.Email, "gpg-key"), cfg.GPGKey); err != nil {
+		return err
 	}
 	if err := r.configSetOrUnset(global, mailAuthKey(cfg.Email, "ssh-private-key"), base64.StdEncoding.EncodeToString([]byte(cfg.SSHPrivateKey))); err != nil {
 		return err
@@ -442,6 +414,7 @@ func (r *Repository) GetSigningConfigForEmail(email string) (*SigningConfig, err
 	cfg.SigningKey = ""
 	cfg.PrivateKey = ""
 	cfg.KeyType = ""
+	cfg.Program = ""
 
 	mailCfg, err := r.GetMailAuthConfig(email)
 	if err != nil {
@@ -462,234 +435,4 @@ func (r *Repository) GetSigningConfigForEmail(email string) (*SigningConfig, err
 		cfg.KeyType = "ssh"
 	}
 	return cfg, nil
-}
-
-func (r *Repository) SignCommit(commitHash plumbing.Hash) (plumbing.Hash, error) {
-	signingConfig, err := r.GetSigningConfig()
-	if err != nil || !signingConfig.SignCommits {
-		return commitHash, nil
-	}
-
-	switch signingConfig.KeyType {
-	case "ssh":
-		return r.signCommitSSH(commitHash, signingConfig)
-	case "gpg", "":
-		return r.signCommitGPG(commitHash, signingConfig)
-	default:
-		return commitHash, fmt.Errorf("unsupported signing key type: %s", signingConfig.KeyType)
-	}
-}
-
-func (r *Repository) SignCommitForEmail(commitHash plumbing.Hash, email string) (plumbing.Hash, error) {
-	signingConfig, err := r.GetSigningConfigForEmail(email)
-	if err != nil {
-		return commitHash, err
-	}
-	if !signingConfig.SignCommits {
-		return commitHash, nil
-	}
-	if signingConfig.SigningKey == "" && signingConfig.PrivateKey == "" {
-		return commitHash, nil
-	}
-
-	switch signingConfig.KeyType {
-	case "ssh":
-		return r.signCommitSSH(commitHash, signingConfig)
-	case "gpg", "":
-		return r.signCommitGPG(commitHash, signingConfig)
-	default:
-		return commitHash, fmt.Errorf("unsupported signing key type: %s", signingConfig.KeyType)
-	}
-}
-
-func (r *Repository) SignCommitForAuthor(commitHash plumbing.Hash, authorEmail string) (plumbing.Hash, error) {
-	if normalizeMail(authorEmail) != "" {
-		identity, err := r.GetUserIdentity()
-		if err != nil || normalizeMail(identity.Email) != normalizeMail(authorEmail) {
-			return r.SignCommitForEmail(commitHash, authorEmail)
-		}
-	}
-	return r.SignCommit(commitHash)
-}
-
-// ShouldSignForAuthor reports whether a commit authored by authorEmail should
-// be signed, and returns the signing config to use. Signing is enabled when
-// either the global commit.gpgsign setting is on, or a per-email GPG/SSH key
-// is configured for the author's email.
-func (r *Repository) ShouldSignForAuthor(authorEmail string) (bool, *SigningConfig, error) {
-	signingConfig, err := r.GetSigningConfig()
-	if err != nil {
-		return false, nil, err
-	}
-	if signingConfig.SignCommits {
-		return true, signingConfig, nil
-	}
-	emailConfig, err := r.GetSigningConfigForEmail(authorEmail)
-	if err != nil {
-		return false, nil, err
-	}
-	if emailConfig.SigningKey != "" || emailConfig.PrivateKey != "" {
-		return true, emailConfig, nil
-	}
-	return false, nil, nil
-}
-
-func (r *Repository) signCommitGPG(commitHash plumbing.Hash, signingConfig *SigningConfig) (plumbing.Hash, error) {
-	commit, err := r.repo.CommitObject(commitHash)
-	if err != nil {
-		return commitHash, err
-	}
-
-	commit.PGPSignature = ""
-	tmpObj := r.repo.Storer.NewEncodedObject()
-	tmpObj.SetType(plumbing.CommitObject)
-	if err := commit.Encode(tmpObj); err != nil {
-		return commitHash, err
-	}
-	reader, err := tmpObj.Reader()
-	if err != nil {
-		return commitHash, err
-	}
-	payload, err := io.ReadAll(reader)
-	reader.Close()
-	if err != nil {
-		return commitHash, err
-	}
-
-	env := os.Environ()
-	if signingConfig.PrivateKey != "" {
-		gnupgHome, err := os.MkdirTemp("", "git-backtrack-gnupg-*")
-		if err != nil {
-			return commitHash, err
-		}
-		defer os.RemoveAll(gnupgHome)
-		if err := os.Chmod(gnupgHome, 0700); err != nil {
-			return commitHash, err
-		}
-		importCmd := exec.Command("gpg", "--batch", "--import")
-		importCmd.Env = append(env, "GNUPGHOME="+gnupgHome)
-		importCmd.Stdin = strings.NewReader(signingConfig.PrivateKey)
-		if out, err := importCmd.CombinedOutput(); err != nil {
-			return commitHash, fmt.Errorf("gpg import failed: %s: %w", strings.TrimSpace(string(out)), err)
-		}
-		env = append(env, "GNUPGHOME="+gnupgHome)
-	}
-	cmd := exec.Command("gpg", "--batch", "--yes", "--status-fd=2", "-bsau", signingConfig.SigningKey)
-	cmd.Env = env
-	cmd.Stdin = strings.NewReader(string(payload))
-	sig, err := cmd.Output()
-	if err != nil {
-		return commitHash, fmt.Errorf("gpg sign failed: %w", err)
-	}
-
-	commit.PGPSignature = string(sig)
-	newObj := r.repo.Storer.NewEncodedObject()
-	newObj.SetType(plumbing.CommitObject)
-	if err := commit.Encode(newObj); err != nil {
-		return commitHash, err
-	}
-
-	newHash, err := r.repo.Storer.SetEncodedObject(newObj)
-	if err != nil {
-		return commitHash, err
-	}
-
-	return newHash, nil
-}
-
-func (r *Repository) signCommitSSH(commitHash plumbing.Hash, signingConfig *SigningConfig) (plumbing.Hash, error) {
-	commit, err := r.repo.CommitObject(commitHash)
-	if err != nil {
-		return commitHash, err
-	}
-
-	tmpObj := r.repo.Storer.NewEncodedObject()
-	tmpObj.SetType(plumbing.CommitObject)
-	if err := commit.Encode(tmpObj); err != nil {
-		return commitHash, err
-	}
-
-	reader, err := tmpObj.Reader()
-	if err != nil {
-		return commitHash, err
-	}
-	commitBytes, err := io.ReadAll(reader)
-	reader.Close()
-	if err != nil {
-		return commitHash, err
-	}
-	raw := string(commitBytes)
-
-	tmpFile, err := os.CreateTemp("", "git-commit-*")
-	if err != nil {
-		return commitHash, err
-	}
-	defer os.Remove(tmpFile.Name())
-	tmpFile.Write(commitBytes)
-	tmpFile.Close()
-
-	sigFile := tmpFile.Name() + ".sig"
-	defer os.Remove(sigFile)
-
-	var keyPath string
-	if signingConfig.PrivateKey != "" {
-		tmpDir, err := os.MkdirTemp("", "git-backtrack-ssh-*")
-		if err != nil {
-			return commitHash, err
-		}
-		defer os.RemoveAll(tmpDir)
-		idPath := filepath.Join(tmpDir, "id")
-		if err := os.WriteFile(idPath, []byte(signingConfig.PrivateKey), 0600); err != nil {
-			return commitHash, fmt.Errorf("failed to write ssh private key: %w", err)
-		}
-		// derive public key from private key
-		deriveCmd := exec.Command("ssh-keygen", "-y", "-f", idPath)
-		deriveCmd.Env = os.Environ()
-		pubKey, err := deriveCmd.Output()
-		if err != nil {
-			return commitHash, fmt.Errorf("failed to derive ssh public key from private key: %w", err)
-		}
-		pubPath := filepath.Join(tmpDir, "id.pub")
-		if err := os.WriteFile(pubPath, pubKey, 0644); err != nil {
-			return commitHash, fmt.Errorf("failed to write ssh public key: %w", err)
-		}
-		keyPath = idPath
-	} else {
-		keyPath = strings.TrimPrefix(signingConfig.SigningKey, "key::")
-	}
-	cmd := exec.Command("ssh-keygen", "-Y", "sign", "-f", keyPath, "-n", "git", tmpFile.Name())
-	cmd.Env = os.Environ()
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return commitHash, fmt.Errorf("ssh-keygen sign failed: %s: %w", out, err)
-	}
-
-	sig, err := os.ReadFile(sigFile)
-	if err != nil {
-		return commitHash, fmt.Errorf("failed to read signature: %w", err)
-	}
-
-	sigStr := strings.TrimSpace(string(sig))
-	gpgHeader := "gpgsig " + strings.ReplaceAll(sigStr, "\n", "\n ") + "\n"
-
-	insertAt := strings.Index(raw, "\nauthor")
-	if insertAt == -1 {
-		return commitHash, fmt.Errorf("malformed commit object")
-	}
-	signed := raw[:insertAt+1] + gpgHeader + raw[insertAt+1:]
-
-	newObj := r.repo.Storer.NewEncodedObject()
-	newObj.SetType(plumbing.CommitObject)
-	w, err := newObj.Writer()
-	if err != nil {
-		return commitHash, err
-	}
-	w.Write([]byte(signed))
-	w.Close()
-
-	newHash, err := r.repo.Storer.SetEncodedObject(newObj)
-	if err != nil {
-		return commitHash, err
-	}
-
-	return newHash, nil
 }

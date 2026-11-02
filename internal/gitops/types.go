@@ -34,6 +34,8 @@ type SigningConfig struct {
 	SigningKey  string
 	PrivateKey  string
 	KeyType     string
+	// Program overrides the signing binary (gpg.program / gpg.ssh.program).
+	Program string
 }
 
 type MailAuthConfig struct {
@@ -85,5 +87,10 @@ type AuthorInfo struct {
 type RewriteResult struct {
 	BackupRef   string
 	ChangedRefs map[plumbing.Hash]plumbing.Hash
-	Errors      []error
+	// NewHead is the checked-out branch tip after the rewrite (zero when the
+	// tip did not change).
+	NewHead plumbing.Hash
+	// Unsigned lists rewritten commits left unsigned although signing was
+	// configured; only populated when HistoryRewriter.AllowUnsigned is set.
+	Unsigned []plumbing.Hash
 }
