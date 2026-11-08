@@ -24,15 +24,6 @@ func NewHistoryRewriter(repo *Repository) *HistoryRewriter {
 	return &HistoryRewriter{repo: repo}
 }
 
-// ApplyChanges plans and applies changes to the checked-out branch.
-func (hr *HistoryRewriter) ApplyChanges(changes []ForgeChange) (*RewriteResult, error) {
-	plan, err := hr.Plan(changes)
-	if err != nil {
-		return nil, err
-	}
-	return hr.Apply(plan)
-}
-
 // Apply writes and signs the planned commits, syncs the working tree and, in
 // one atomic transaction, moves the branch refs and records their old and new
 // tips as a backup.

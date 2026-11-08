@@ -361,6 +361,16 @@ func TestApplyChangesCombinesCommits(t *testing.T) {
 	}
 }
 
+// ApplyChanges plans and applies changes to the checked-out branch in one
+// step, as the TUI and tool do with Plan and Apply.
+func (hr *HistoryRewriter) ApplyChanges(changes []ForgeChange) (*RewriteResult, error) {
+	plan, err := hr.Plan(changes)
+	if err != nil {
+		return nil, err
+	}
+	return hr.Apply(plan)
+}
+
 func initGitRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
