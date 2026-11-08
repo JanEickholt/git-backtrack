@@ -204,6 +204,37 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 		fmt.Fprintln(stdout, "note: tokens and keys are stored encoded, not encrypted, in git config; anyone who can read this machine's git config can recover them")
 		return 0
 
+	case "remove":
+		fs := flag.NewFlagSet("auth remove", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		path := fs.String("path", ".", "path to git repository")
+		email := fs.String("email", "", "email address whose credentials to delete")
+		global := fs.Bool("global", true, "remove from global git config (default)")
+		local := fs.Bool("local", false, "remove from local repository config instead of global config")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2
+		}
+		repo, err := gitops.Open(*path)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error opening repository: %v\n", err)
+			return 1
+		}
+		scope := "local"
+		if *global && !*local {
+			scope = "global"
+		}
+		removed, err := repo.RemoveMailAuthConfig(*email, scope == "global")
+		if err != nil {
+			fmt.Fprintf(stderr, "Error removing auth config: %v\n", err)
+			return 1
+		}
+		if !removed {
+			fmt.Fprintf(stderr, "no %s auth config for %s\n", scope, strings.TrimSpace(*email))
+			return 1
+		}
+		fmt.Fprintf(stdout, "removed %s auth config for %s\n", scope, strings.TrimSpace(*email))
+		return 0
+
 	case "get":
 		fs := flag.NewFlagSet("auth get", flag.ContinueOnError)
 		fs.SetOutput(stderr)
@@ -271,6 +302,7 @@ func printAuthUsage(out *os.File) {
   git-backtrack auth set --email EMAIL [--github-token TOKEN] [--gitlab-token TOKEN] [--gpg-key KEYID | --gpg-private-key PATH] [--ssh-private-key PATH] [--global] [--local] [--path PATH]
   git-backtrack auth get --email EMAIL [--show-tokens] [--path PATH]
   git-backtrack auth list [--show-tokens] [--path PATH]
+  git-backtrack auth remove --email EMAIL [--global] [--local] [--path PATH]
 
 Signing: rewritten commits by EMAIL are signed with the per-email key.
   --gpg-key KEYID          use a key already in your gpg keyring (recommended; stores only the id)

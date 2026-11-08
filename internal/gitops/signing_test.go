@@ -255,3 +255,28 @@ func TestParseGPGFingerprintRequiresSecretKey(t *testing.T) {
 		t.Fatalf("public fingerprint = %q, want empty", got)
 	}
 }
+
+func TestRemoveMailAuthConfigDeletesTheWholeEntry(t *testing.T) {
+	dir := initGitRepo(t)
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	if err := repo.SetMailAuthConfig(MailAuthConfig{Email: "carol@example.com", GitHubToken: "ghp_carol"}, false); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	removed, err := repo.RemoveMailAuthConfig("Carol@Example.com", false)
+	if err != nil || !removed {
+		t.Fatalf("remove = %v, %v; want true, nil", removed, err)
+	}
+	configs, err := repo.ListMailAuthConfigs()
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(configs) != 0 {
+		t.Fatalf("entries left after remove: %+v", configs)
+	}
+	if removed, err := repo.RemoveMailAuthConfig("carol@example.com", false); err != nil || removed {
+		t.Fatalf("second remove = %v, %v; want false, nil", removed, err)
+	}
+}

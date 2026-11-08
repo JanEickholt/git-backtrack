@@ -275,6 +275,26 @@ func (r *Repository) SetMailAuthConfig(cfg MailAuthConfig, global bool) error {
 	return nil
 }
 
+// RemoveMailAuthConfig deletes every credential stored for email in one
+// scope and reports whether there was anything to delete.
+func (r *Repository) RemoveMailAuthConfig(email string, global bool) (bool, error) {
+	email = normalizeMail(email)
+	if email == "" {
+		return false, fmt.Errorf("email is required")
+	}
+	section := mailAuthSection(email)
+	if _, err := r.gitOutput("config", configScope(global), "--get-regexp", "^"+section+`\.`); err != nil {
+		if exitCode(err) == 1 {
+			return false, nil
+		}
+		return false, err
+	}
+	if _, err := r.gitOutput("config", configScope(global), "--remove-section", section); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (r *Repository) GetMailAuthConfig(email string) (*MailAuthConfig, error) {
 	return r.getMailAuthConfig(email, []string{"--local", "--global"})
 }
