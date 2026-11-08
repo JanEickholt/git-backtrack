@@ -713,11 +713,10 @@ func (hr *HistoryRewriter) planFold(plan *RewritePlan, leader *object.Commit, pa
 // mergeTrees three-way merges theirs into ours over base and returns the
 // result tree. commit names the commit being replayed, for conflict reports.
 func (hr *HistoryRewriter) mergeTrees(commit, base, ours, theirs plumbing.Hash) (plumbing.Hash, error) {
-	switch {
-	case base == ours || ours == theirs:
-		return theirs, nil
-	case base == theirs:
-		return ours, nil
+	// An in-process failure, such as a tree a partial clone has yet to
+	// fetch, falls through to git, which can fetch it.
+	if merged, ok, err := hr.mergeTreesInProcess(base, ours, theirs); ok && err == nil {
+		return merged, nil
 	}
 	if err := hr.requireReplayGit(); err != nil {
 		return plumbing.ZeroHash, err
