@@ -169,13 +169,11 @@ func (s *commitSigner) originallySignedByDefaultKey(original plumbing.Hash, emai
 	if len(s.defaultKeyFprs) == 0 {
 		return false
 	}
-	cmd := exec.Command("git", "-C", s.repo.path, "log", "-1", "--format=%G?%n%GP%n%GF", original.String())
-	cmd.Env = os.Environ()
-	out, err := cmd.Output()
+	out, err := execGit(s.repo.path, nil, nil, "log", "-1", "--format=%G?%n%GP%n%GF", original.String())
 	if err != nil {
 		return false
 	}
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if len(lines) == 0 || (lines[0] != "G" && lines[0] != "U") {
 		return false
 	}

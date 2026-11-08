@@ -28,9 +28,7 @@ type historyGraph struct {
 // next to listing commits with messages (which validation already does); bound
 // the walk if repositories beyond ~1M commits become a target.
 func (hr *HistoryRewriter) loadHistoryGraph(tip plumbing.Hash) (*historyGraph, error) {
-	// Raw parents, like the object reads below: replace refs must not make the
-	// walk and the rewritten objects disagree.
-	out, err := hr.gitOutput(hr.repo.path, "--no-replace-objects", "rev-list", "--topo-order", "--reverse", "--parents", tip.String())
+	out, err := hr.gitOutput(hr.repo.path, "rev-list", "--topo-order", "--reverse", "--parents", tip.String())
 	if err != nil {
 		return nil, fmt.Errorf("walk history: %w", err)
 	}

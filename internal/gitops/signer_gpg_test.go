@@ -239,3 +239,46 @@ func TestRewriteResignsCommitsAlreadySignedByDefaultKey(t *testing.T) {
 		t.Fatalf("author change to stranger: expected SigningError, got %v", err)
 	}
 }
+
+// Regression: log.showSignature=true printed gpg output into the commit list
+// and into the signer's check that a commit already carried the default key's
+// signature, and i18n.logOutputEncoding re-encoded listed messages.
+func TestUserLogConfigDoesNotChangeParsedOutput(t *testing.T) {
+	fpr := setupTestGPG(t, "Test User <test@example.com>")
+	dir := initGitRepo(t)
+	gitOutput(t, dir, "config", "user.signingkey", fpr)
+	commitAs(t, dir, "a.txt", "test@example.com")
+	// b.txt: another email, signed by the default key just like git would.
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("b\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitOutput(t, dir, "add", "b.txt")
+	cmd := exec.Command("git", "-C", dir, "commit", "-S", "-m", "café")
+	cmd.Env = append(os.Environ(), "GIT_AUTHOR_EMAIL=alt@uni.example", "GIT_COMMITTER_EMAIL=alt@uni.example")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("signed commit: %s: %v", out, err)
+	}
+	gitOutput(t, dir, "config", "commit.gpgsign", "true")
+	gitOutput(t, dir, "config", "log.showSignature", "true")
+	gitOutput(t, dir, "config", "i18n.logOutputEncoding", "ISO-8859-1")
+	root := strings.TrimSpace(gitOutput(t, dir, "rev-list", "--max-parents=0", "HEAD"))
+
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	commits, err := repo.ListCommitsTopo("refs/heads/main", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(commits) != 2 || commits[0].Message != "café" || commits[1].Message != "a.txt" || !commits[0].StatsLoaded || commits[0].Additions != 1 {
+		t.Fatalf("commits = %+v, want café and a.txt with stats", commits)
+	}
+	// Editing the root replays b, which may only be re-signed after the
+	// signer confirms from git log that the default key already signed it.
+	if _, err := NewHistoryRewriter(repo).ApplyChanges([]ForgeChange{{OriginalHash: plumbing.NewHash(root), Operation: ForgeEdit, NewMessage: "a2\n"}}); err != nil {
+		t.Fatalf("apply changes: %v", err)
+	}
+	gitOutput(t, dir, "config", "--unset", "log.showSignature")
+	assertAllSigned(t, dir, "HEAD")
+}

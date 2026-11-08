@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/go-git/go-git/v5/plumbing"
@@ -40,9 +41,16 @@ func exitCode(err error) int {
 	return -1
 }
 
+// pinnedGitArgs keep user configuration out of the output this package
+// parses: log.showSignature prints gpg output into git log, and a
+// non-UTF-8 i18n.logOutputEncoding re-encodes messages and names. Replace refs
+// are ignored so every command sees the raw objects the rewrite reads and
+// writes.
+var pinnedGitArgs = []string{"--no-replace-objects", "-c", "log.showSignature=false", "-c", "i18n.logOutputEncoding=UTF-8"}
+
 // execGit runs git in dir and returns stdout. env nil means os.Environ().
 func execGit(dir string, stdin io.Reader, env []string, args ...string) (string, error) {
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd := exec.Command("git", slices.Concat([]string{"-C", dir}, pinnedGitArgs, args)...)
 	if env == nil {
 		env = os.Environ()
 	}
