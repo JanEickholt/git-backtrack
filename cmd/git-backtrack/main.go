@@ -1,3 +1,6 @@
+// Command git-backtrack edits local git history: the interactive TUI by
+// default, the JSON tool mode for scripts (git-backtrack help --json), and
+// the auth subcommands for per-email tokens and signing keys.
 package main
 
 import (

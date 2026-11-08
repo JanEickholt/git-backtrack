@@ -1,3 +1,6 @@
+// Package gitops reads repositories and rewrites their history: the replay
+// engine, atomic ref moves with backups and restore, commit signing, and
+// pushes of rewritten branches.
 package gitops
 
 import (

@@ -21,7 +21,6 @@ type ProjectedListResponse struct {
 	Remaining int              `json:"remaining,omitempty"`
 	Truncated bool             `json:"truncated,omitempty"`
 	Commits   []map[string]any `json:"commits"`
-	Errors    []Error          `json:"errors,omitempty"`
 }
 
 var listFieldNames = []string{

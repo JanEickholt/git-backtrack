@@ -1,3 +1,4 @@
+// Package tui is git-backtrack's interactive terminal interface.
 package tui
 
 import (
