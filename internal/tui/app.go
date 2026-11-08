@@ -1442,6 +1442,9 @@ func (m Model) applyBatchChanges() (tea.Model, tea.Cmd) {
 	}
 
 	if hasSmartAdjust {
+		// Smart adjust weighs commits by size; line stats load lazily (and
+		// not at all while line diffs are hidden), so fetch what is missing.
+		m.loadSelectedLineStats()
 		smartAdjustMap := calculateSmartTimeAdjust(m.commits, m.selectedCommits, smartAdjustDuration)
 		for hashStr, smartDuration := range smartAdjustMap {
 			if smartDuration == 0 {
@@ -1754,6 +1757,28 @@ func (m Model) firstUnloadedLineDiffIndex() int {
 		}
 	}
 	return -1
+}
+
+func (m *Model) loadSelectedLineStats() {
+	var missing []plumbing.Hash
+	for _, commit := range m.commits {
+		if m.selectedCommits[commit.Hash.String()] && !commit.StatsLoaded {
+			missing = append(missing, commit.Hash)
+		}
+	}
+	if len(missing) == 0 || m.repo == nil {
+		return
+	}
+	stats, err := m.repo.LoadCommitStats(missing)
+	if err != nil {
+		m.revertStatus = fmt.Sprintf("Line diff stats failed: %v", err)
+		return
+	}
+	byHash := make(map[string]gitops.CommitStats, len(stats))
+	for hash, stat := range stats {
+		byHash[hash.String()] = stat
+	}
+	m.applyLineStats(byHash)
 }
 
 func (m *Model) applyLineStats(stats map[string]gitops.CommitStats) {

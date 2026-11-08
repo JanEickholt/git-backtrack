@@ -1,0 +1,151 @@
+package tui
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/go-git/go-git/v5/plumbing"
+
+	"github.com/Jan/git-backtrack/internal/gitops"
+)
+
+func foldOps(m Model) map[string]gitops.ForgeOperation {
+	ops := make(map[string]gitops.ForgeOperation, len(m.editQueue))
+	for _, change := range m.editQueue {
+		ops[change.OriginalHash.String()[:1]] = change.Operation
+	}
+	return ops
+}
+
+func testCommits(prefixes ...string) []gitops.CommitInfo {
+	commits := make([]gitops.CommitInfo, len(prefixes))
+	for i, prefix := range prefixes {
+		commits[i] = gitops.CommitInfo{Hash: plumbing.NewHash(strings.Repeat(prefix, 40))}
+	}
+	return commits
+}
+
+// No fold may keep a member that carries another operation: the engine
+// refuses such groups, so every toggle that touches a member dissolves it.
+func TestTogglesDissolveFoldsTheyTouch(t *testing.T) {
+	commits := testCommits("a", "b", "c")
+	a, b, c := commits[0], commits[1], commits[2]
+
+	m := Model{}
+	m.toggleCombineForCommits([]gitops.CommitInfo{a, b, c}, a.Hash)
+	m.toggleDropForCommits([]gitops.CommitInfo{b})
+	if ops := foldOps(m); len(ops) != 1 || ops["b"] != gitops.ForgeDrop {
+		t.Fatalf("after dropping a fold member: %v, want only b dropped", ops)
+	}
+
+	m = Model{}
+	m.toggleCombineForCommits([]gitops.CommitInfo{a, b}, a.Hash)
+	m.toggleCombineForCommits([]gitops.CommitInfo{b, c}, c.Hash)
+	if ops := foldOps(m); len(ops) != 2 || ops["b"] != gitops.ForgeCombine || ops["c"] != gitops.ForgeCombine {
+		t.Fatalf("overlapping fold: %v, want only b and c folded", ops)
+	}
+	if change := m.editMap[b.Hash.String()]; len(change.CombineGroup) != 2 || change.CombineAnchor != c.Hash {
+		t.Fatalf("b carries group %v anchor %s, want the new fold", change.CombineGroup, change.CombineAnchor)
+	}
+	if _, stale := m.editMap[a.Hash.String()]; stale {
+		t.Fatal("a still folds into a dissolved group")
+	}
+}
+
+func repoModel(t *testing.T, script ...[]string) (Model, string) {
+	t.Helper()
+	dir := t.TempDir()
+	run := func(args ...string) string {
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("init", "-q", "-b", "main")
+	for _, step := range script {
+		if step[0] == "write" {
+			if err := os.WriteFile(filepath.Join(dir, step[1]), []byte(step[2]), 0644); err != nil {
+				t.Fatal(err)
+			}
+			run("add", step[1])
+			run("commit", "-q", "-m", step[3])
+			continue
+		}
+		run(step...)
+	}
+	repo, err := gitops.Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	m := NewModelWithOptions(repo, Options{PlainView: true})
+	return m, dir
+}
+
+func commitBySubject(t *testing.T, m Model, subject string) gitops.CommitInfo {
+	t.Helper()
+	for _, commit := range m.commits {
+		if strings.TrimSpace(commit.Message) == subject {
+			return commit
+		}
+	}
+	t.Fatalf("no commit %q", subject)
+	return gitops.CommitInfo{}
+}
+
+func TestConfirmScreenShowsConflictAndRefusesToApply(t *testing.T) {
+	m, dir := repoModel(t,
+		[]string{"write", "f.txt", "1\n", "one"},
+		[]string{"write", "f.txt", "2\n", "two"},
+		[]string{"write", "f.txt", "3\n", "three"},
+	)
+	m.setChange(gitops.ForgeChange{OriginalHash: commitBySubject(t, m, "two").Hash, Operation: gitops.ForgeDrop})
+	headBefore := m.commits[0].Hash
+
+	updated, _ := m.handleListKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = updated.(Model)
+	if m.state != ViewConfirm || m.planErr == nil {
+		t.Fatalf("state %v planErr %v, want confirm screen with a plan error", m.state, m.planErr)
+	}
+	if view := m.renderConfirmView(); !strings.Contains(view, "cannot be applied") || !strings.Contains(view, "f.txt") {
+		t.Fatalf("confirm view does not explain the conflict:\n%s", view)
+	}
+	updated, _ = m.handleConfirmKey(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if m.state != ViewConfirm {
+		t.Fatalf("enter on a refused plan moved to state %v", m.state)
+	}
+	out, _ := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
+	if strings.TrimSpace(string(out)) != headBefore.String() {
+		t.Fatal("HEAD moved although the plan was refused")
+	}
+}
+
+func TestConfirmAppliesThePlannedRewrite(t *testing.T) {
+	m, dir := repoModel(t,
+		[]string{"write", "a.txt", "a\n", "a"},
+		[]string{"write", "b.txt", "b\n", "b"},
+		[]string{"write", "c.txt", "c\n", "c"},
+	)
+	m.setChange(gitops.ForgeChange{OriginalHash: commitBySubject(t, m, "b").Hash, Operation: gitops.ForgeDrop})
+
+	updated, _ := m.handleListKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = updated.(Model)
+	if m.planErr != nil || m.plan == nil || m.plan.Rewritten() != 2 {
+		t.Fatalf("plan %v err %v, want 2 rewritten commits", m.plan, m.planErr)
+	}
+	updated, _ = m.handleConfirmKey(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if m.err != nil || m.result == nil || m.result.BackupRef == "" {
+		t.Fatalf("apply err %v result %+v, want success with a backup", m.err, m.result)
+	}
+	out, _ := exec.Command("git", "-C", dir, "log", "--format=%s").Output()
+	if subjects := strings.Join(strings.Fields(string(out)), " "); subjects != "c a" {
+		t.Fatalf("log = %q, want c a", subjects)
+	}
+}
