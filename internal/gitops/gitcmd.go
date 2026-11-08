@@ -68,8 +68,7 @@ func (hr *HistoryRewriter) gitOutput(dir string, args ...string) (string, error)
 
 // isBare reports whether the repository has no working tree to keep in sync.
 func (r *Repository) isBare() bool {
-	inside, err := r.gitOutput("rev-parse", "--is-inside-work-tree")
-	return err != nil || strings.TrimSpace(inside) != "true"
+	return r.layout.worktree == ""
 }
 
 // syncWorktree moves the index and working tree of the main checkout from the

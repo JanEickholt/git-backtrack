@@ -17,7 +17,10 @@ var ErrNotAGitRepository = errors.New("not a git repository")
 
 type Repository struct {
 	repo *git.Repository
-	path string
+	// path is where git commands run: the worktree root, or the git dir of
+	// a bare repository.
+	path   string
+	layout repoLayout
 }
 
 type LogFilter struct {
@@ -69,27 +72,27 @@ func filterByEmail(commits []CommitInfo, pattern *regexp.Regexp) []CommitInfo {
 	return matched
 }
 
-// openOptions lets Open work from a subdirectory and inside linked worktrees,
-// whose refs and objects live in the main repository's common dir.
-var openOptions = &git.PlainOpenOptions{DetectDotGit: true, EnableDotGitCommonDir: true}
-
+// Open opens the repository containing path: any directory of a working
+// tree (linked worktrees included) or a bare repository.
 func Open(path string) (*Repository, error) {
-	repo, err := git.PlainOpenWithOptions(path, openOptions)
+	layout, err := locateRepository(path)
 	if err != nil {
-		if errors.Is(err, git.ErrRepositoryNotExists) {
-			return nil, ErrNotAGitRepository
-		}
-		return nil, fmt.Errorf("failed to open repository: %w", err)
+		return nil, err
 	}
-	root := path
-	if worktree, err := repo.Worktree(); err == nil {
-		root = worktree.Filesystem.Root()
+	repo, err := layout.open()
+	if err != nil {
+		return nil, err
 	}
-	return &Repository{repo: repo, path: root}, nil
+	root := layout.worktree
+	if root == "" {
+		root = layout.gitDir
+	}
+	return &Repository{repo: repo, path: root, layout: layout}, nil
 }
 
+// Reload drops go-git's caches after git itself changed refs or objects.
 func (r *Repository) Reload() error {
-	repo, err := git.PlainOpenWithOptions(r.path, openOptions)
+	repo, err := r.layout.open()
 	if err != nil {
 		return fmt.Errorf("failed to reopen repository: %w", err)
 	}
