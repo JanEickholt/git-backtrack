@@ -425,22 +425,6 @@ func (s *commitSigner) signSSH(payload []byte, cfg *SigningConfig) (string, erro
 	return string(sig), nil
 }
 
-// SignCommit signs commitHash for its author using the same policy as
-// history rewrites. It is used by the debug mode of the TUI binary.
-func (r *Repository) SignCommit(commitHash plumbing.Hash) (plumbing.Hash, error) {
-	commit, err := r.repo.CommitObject(commitHash)
-	if err != nil {
-		return commitHash, err
-	}
-	signer, err := newCommitSigner(r, false)
-	if err != nil {
-		return commitHash, err
-	}
-	defer signer.close()
-	newHash, _, err := signer.sign(commitHash, commit.Author.Email, commitHash)
-	return newHash, err
-}
-
 func shortHash(hash plumbing.Hash) string {
 	return hash.String()[:7]
 }

@@ -3,6 +3,7 @@ package gitops
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,12 +23,18 @@ type Repository struct {
 type LogFilter struct {
 	Since  string
 	Before string
+	// Author is a git regular expression matched against "Name <email>".
 	Author string
-	Email  string
+	// Email is a regular expression matched case-insensitively against the
+	// author email alone. It narrows Author rather than widening it, which
+	// is why it runs here instead of as a second git --author (git ORs
+	// those).
+	Email string
 }
 
+// GitArgs returns the git log arguments for every filter except Email.
 func (f LogFilter) GitArgs() []string {
-	args := make([]string, 0, 4)
+	args := make([]string, 0, 3)
 	if f.Since != "" {
 		args = append(args, "--since="+f.Since)
 	}
@@ -37,10 +44,29 @@ func (f LogFilter) GitArgs() []string {
 	if f.Author != "" {
 		args = append(args, "--author="+f.Author)
 	}
-	if f.Email != "" {
-		args = append(args, "--author="+f.Email)
-	}
 	return args
+}
+
+// EmailPattern compiles Email, or returns nil when there is none.
+func (f LogFilter) EmailPattern() (*regexp.Regexp, error) {
+	if f.Email == "" {
+		return nil, nil
+	}
+	pattern, err := regexp.Compile("(?i)" + f.Email)
+	if err != nil {
+		return nil, fmt.Errorf("invalid email pattern %q: %w", f.Email, err)
+	}
+	return pattern, nil
+}
+
+func filterByEmail(commits []CommitInfo, pattern *regexp.Regexp) []CommitInfo {
+	matched := commits[:0]
+	for _, commit := range commits {
+		if pattern.MatchString(commit.AuthorEmail) {
+			matched = append(matched, commit)
+		}
+	}
+	return matched
 }
 
 // openOptions lets Open work from a subdirectory and inside linked worktrees,
@@ -71,10 +97,6 @@ func (r *Repository) Reload() error {
 	return nil
 }
 
-func (r *Repository) ListAllCommits() ([]CommitInfo, error) {
-	return r.ListAllCommitsWithStats(true)
-}
-
 func (r *Repository) ListAllCommitsWithStats(includeStats bool) ([]CommitInfo, error) {
 	return r.listCommitInfoFromGit(includeStats, "--exclude=refs/backtrack-backup/*", "--all")
 }
@@ -102,13 +124,16 @@ func (r *Repository) ListCommitsTopo(refName string, includeStats bool) ([]Commi
 }
 
 func (r *Repository) ListCommitsFromRefWindowWithStats(refName string, includeStats bool, limit int, offset int, filter LogFilter) ([]CommitInfo, error) {
-	filterArgs := filter.GitArgs()
-	args := []string{"--topo-order"}
-	args = append(args, filterArgs...)
-	if offset > 0 {
+	email, err := filter.EmailPattern()
+	if err != nil {
+		return nil, err
+	}
+	args := append([]string{"--topo-order"}, filter.GitArgs()...)
+	// git pages by itself unless the email filter still has to run here.
+	if email == nil && offset > 0 {
 		args = append(args, "--skip="+strconv.Itoa(offset))
 	}
-	if limit > 0 {
+	if email == nil && limit > 0 {
 		args = append(args, "--max-count="+strconv.Itoa(limit))
 	}
 	args = append(args, refName)
@@ -116,6 +141,13 @@ func (r *Repository) ListCommitsFromRefWindowWithStats(refName string, includeSt
 	commits, err := r.listCommitInfoFromGitPreservingOrder(includeStats, args...)
 	if err != nil {
 		return nil, err
+	}
+	if email != nil {
+		commits = filterByEmail(commits, email)
+		commits = commits[min(max(offset, 0), len(commits)):]
+		if limit > 0 && len(commits) > limit {
+			commits = commits[:limit]
+		}
 	}
 
 	branchName := ""
@@ -128,6 +160,10 @@ func (r *Repository) ListCommitsFromRefWindowWithStats(refName string, includeSt
 }
 
 func (r *Repository) CountCommitsFromRef(refName string, filter LogFilter) (int, error) {
+	if filter.Email != "" {
+		commits, err := r.ListCommitsFromRefWindowWithStats(refName, false, 0, 0, filter)
+		return len(commits), err
+	}
 	if err := r.Reload(); err != nil {
 		return 0, err
 	}
@@ -143,30 +179,6 @@ func (r *Repository) CountCommitsFromRef(refName string, filter LogFilter) (int,
 		return 0, fmt.Errorf("parse commit count: %w", err)
 	}
 	return count, nil
-}
-
-func (r *Repository) ListAllCommitsWithGraph() ([]CommitInfo, *Graph, error) {
-	return r.ListAllCommitsWithGraphOrder(DefaultGraphOrder())
-}
-
-func (r *Repository) ListCommitsFromRefWithGraph(refName string) ([]CommitInfo, *Graph, error) {
-	return r.ListCommitsFromRefWithGraphOrder(refName, DefaultGraphOrder())
-}
-
-func (r *Repository) ListAllCommitsWithGraphOrder(order GraphOrder) ([]CommitInfo, *Graph, error) {
-	return r.listCommitsWithGraph(order, "", "--exclude=refs/backtrack-backup/*", "--all")
-}
-
-func (r *Repository) ListCommitsFromRefWithGraphOrder(refName string, order GraphOrder) ([]CommitInfo, *Graph, error) {
-	branchName := ""
-	if strings.HasPrefix(refName, "refs/heads/") {
-		branchName = strings.TrimPrefix(refName, "refs/heads/")
-	}
-	return r.listCommitsWithGraph(order, branchName, refName)
-}
-
-func (r *Repository) listCommitsWithGraph(order GraphOrder, branchName string, refArgs ...string) ([]CommitInfo, *Graph, error) {
-	return r.listCommitsWithGraphAndStats(order, true, branchName, refArgs...)
 }
 
 func (r *Repository) ListAllCommitsWithGraphOrderAndStats(order GraphOrder, includeStats bool) ([]CommitInfo, *Graph, error) {

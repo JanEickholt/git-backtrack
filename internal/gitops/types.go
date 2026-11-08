@@ -1,6 +1,9 @@
 package gitops
 
 import (
+	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
@@ -84,9 +87,28 @@ type AuthorInfo struct {
 	Email string
 }
 
+// Validate rejects identities that cannot be written as a well-formed git
+// author line: an empty name or email, angle brackets (they delimit the
+// email), and line breaks or NUL bytes (they would inject extra headers into
+// the commit object).
+func (a AuthorInfo) Validate() error {
+	if strings.TrimSpace(a.Name) == "" {
+		return errors.New("author name is empty")
+	}
+	if strings.TrimSpace(a.Email) == "" {
+		return errors.New("author email is empty")
+	}
+	for _, part := range []string{a.Name, a.Email} {
+		if strings.ContainsAny(part, "<>\n\r\x00") {
+			return fmt.Errorf("%q contains <, >, a line break or a NUL byte", part)
+		}
+	}
+	return nil
+}
+
 type RewriteResult struct {
 	// BackupRef is the refs/backtrack-backup/<timestamp> prefix holding every
-	// local branch as it was before the rewrite (empty when no ref moved).
+	// branch the rewrite moved, as it was before (empty when no ref moved).
 	BackupRef string
 	// ChangedRefs maps every replaced or removed commit to the commit that now
 	// takes its place: the rewritten commit, the fold it joined, or for a

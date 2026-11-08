@@ -529,19 +529,6 @@ func TestValidateWarnsOnDateBeforeParent(t *testing.T) {
 	}
 }
 
-func TestIsCommandIncludesNewCommands(t *testing.T) {
-	for _, name := range []string{"help", "list", "validate", "apply", "backups", "restore"} {
-		if !IsCommand(name) {
-			t.Fatalf("IsCommand(%q) = false, want true", name)
-		}
-	}
-	for _, name := range []string{"unknown", "mcp", ""} {
-		if IsCommand(name) {
-			t.Fatalf("IsCommand(%q) = true, want false", name)
-		}
-	}
-}
-
 func TestToolHelpExposesBackupsRestoreAndWarningCodes(t *testing.T) {
 	response := toolHelp()
 	if !hasCommandHelp(response.Commands, "backups") {

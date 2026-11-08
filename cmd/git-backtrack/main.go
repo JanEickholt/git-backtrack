@@ -24,13 +24,15 @@ func main() {
 		os.Exit(runAuth(os.Args[2:], os.Stdout, os.Stderr))
 	}
 
-	if len(os.Args) > 1 && tool.IsCommand(os.Args[1]) {
+	// Any first argument that is not a flag names a command; tool.Run
+	// reports unknown ones instead of silently starting the TUI.
+	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
 		os.Exit(tool.Run(os.Args[1:], os.Stdout, os.Stderr))
 	}
 
 	repoPath := flag.String("path", ".", "path to git repository")
 	showVersion := flag.Bool("version", false, "show version information")
-	debugMode := flag.Bool("debug", false, "debug mode - test git operations without TUI")
+	debugMode := flag.Bool("debug", false, "print repository and signing diagnostics without starting the TUI (read-only)")
 	graphView := flag.Bool("graph", false, "show graph rendering in the overview")
 	graphOrderValue := flag.String("graph-order", "topo", "graph order: topo, date, author-date, or first-parent")
 	cleanView := flag.Bool("clean", false, "disable graph and aligned column spacing in the overview (default)")
@@ -42,6 +44,10 @@ func main() {
 	lineDiffs := flag.Bool("line-diffs", false, "show +N/-N line diff stats in the overview")
 	showLineDiffs := flag.Bool("show-line-diffs", false, "alias for --line-diffs")
 	flag.Parse()
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "Error: unexpected argument %q; commands go first (run git-backtrack help --json)\n", flag.Arg(0))
+		os.Exit(2)
+	}
 
 	if *showVersion {
 		fmt.Printf("git-backtrack %s (commit: %s, built: %s)\n", version, commit, date)
@@ -62,7 +68,7 @@ func main() {
 
 	if *debugMode {
 		fmt.Println("Debug mode - testing git operations...")
-		commits, err := repo.ListAllCommits()
+		commits, err := repo.ListAllCommitsWithStats(false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error listing commits: %v\n", err)
 			os.Exit(1)
@@ -81,15 +87,6 @@ func main() {
 			fmt.Fprintf(os.Stderr, "signing config error: %v\n", err)
 		} else {
 			fmt.Printf("SignCommits: %v\nSigningKey: %q\nKeyType: %q\n", sigCfg.SignCommits, sigCfg.SigningKey, sigCfg.KeyType)
-		}
-
-		if len(commits) > 0 {
-			newHash, err := repo.SignCommit(commits[0].Hash)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "sign error: %v\n", err)
-			} else {
-				fmt.Printf("original: %s\nsigned:   %s\n", commits[0].Hash.String()[:7], newHash.String()[:7])
-			}
 		}
 		fmt.Println("Debug mode completed successfully.")
 		os.Exit(0)

@@ -33,8 +33,9 @@ func (hr *HistoryRewriter) ApplyChanges(changes []ForgeChange) (*RewriteResult, 
 	return hr.Apply(plan)
 }
 
-// Apply writes and signs the planned commits, backs up every local branch,
-// syncs the working tree and moves the branch refs in one atomic transaction.
+// Apply writes and signs the planned commits, syncs the working tree and, in
+// one atomic transaction, moves the branch refs and records their old and new
+// tips as a backup.
 // Nothing outside the object database changes unless every step before the
 // ref move succeeded.
 func (hr *HistoryRewriter) Apply(plan *RewritePlan) (*RewriteResult, error) {
@@ -68,32 +69,17 @@ func (hr *HistoryRewriter) Apply(plan *RewritePlan) (*RewriteResult, error) {
 		return result, nil
 	}
 
-	backupRef, err := hr.CreateFullBackup()
+	backupRef, err := hr.uniqueBackupPrefix("")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create backup: %w", err)
+		return nil, fmt.Errorf("failed to choose backup name: %w", err)
 	}
-	result.BackupRef = backupRef
 
 	// The checked-out branch may be the rewritten one or another branch that
-	// moves along; either way its index and working tree move first, so
-	// conflicting local changes abort before any ref moves.
-	var worktreeFrom, worktreeTo plumbing.Hash
-	for _, update := range updates {
-		if update.Name == plan.headBranch {
-			worktreeFrom, worktreeTo = update.Old, update.New
-		}
-	}
-	if err := hr.syncWorktree(worktreeFrom, worktreeTo); err != nil {
-		hr.deleteBackup(backupRef)
+	// moves along; moveRefs keeps its index and working tree in step.
+	if err := hr.moveRefs(updates, plan.headBranch, backupRef, "git-backtrack: rewrite "+plan.Branch.Short()+" (backup "+backupRef+")"); err != nil {
 		return nil, err
 	}
-	if err := hr.updateRefs(updates, "git-backtrack: rewrite "+plan.Branch.Short()+" (backup "+backupRef+")"); err != nil {
-		if syncErr := hr.syncWorktree(worktreeTo, worktreeFrom); syncErr != nil {
-			return nil, fmt.Errorf("%w (restoring the working tree also failed: %v)", err, syncErr)
-		}
-		hr.deleteBackup(backupRef)
-		return nil, err
-	}
+	result.BackupRef = backupRef
 	if newTip := plan.resolve(plan.Tip).finalHash(); newTip != plan.Tip {
 		result.NewHead = newTip
 	}

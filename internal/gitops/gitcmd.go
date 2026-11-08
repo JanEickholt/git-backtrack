@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/go-git/go-git/v5/plumbing"
@@ -86,6 +87,58 @@ func (hr *HistoryRewriter) syncWorktree(from, to plumbing.Hash) error {
 		return fmt.Errorf("working tree has uncommitted changes that conflict with the new history; commit or stash them first: %w", err)
 	}
 	return nil
+}
+
+// worktreeOperations are the state files git keeps in a worktree's git dir
+// while a multi-step command waits for the user.
+var worktreeOperations = []struct{ path, name string }{
+	{"MERGE_HEAD", "merge"},
+	{"CHERRY_PICK_HEAD", "cherry-pick"},
+	{"REVERT_HEAD", "revert"},
+	{"rebase-merge", "rebase"},
+	{"rebase-apply", "rebase"},
+	{"BISECT_LOG", "bisect"},
+}
+
+// operationInProgress names a merge, cherry-pick, revert, rebase or bisect
+// waiting in this worktree that rewriting branch would interfere with: any of
+// them while branch is checked out here, and a rebase of branch (which runs
+// on a detached HEAD and moves branch when it finishes). It returns "" when
+// there is none.
+func (hr *HistoryRewriter) operationInProgress(branch, headBranch plumbing.ReferenceName) (string, error) {
+	if hr.repo.isBare() {
+		return "", nil
+	}
+	args := []string{"rev-parse"}
+	for _, op := range worktreeOperations {
+		args = append(args, "--git-path", op.path)
+	}
+	out, err := hr.gitOutput(hr.repo.path, args...)
+	if err != nil {
+		return "", fmt.Errorf("locate worktree state: %w", err)
+	}
+	paths := strings.Split(strings.TrimSpace(out), "\n")
+	for i, op := range worktreeOperations {
+		if i >= len(paths) {
+			break
+		}
+		path := paths[i]
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(hr.repo.path, path)
+		}
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		if branch == headBranch {
+			return op.name, nil
+		}
+		if op.name == "rebase" {
+			if headName, err := os.ReadFile(filepath.Join(path, "head-name")); err == nil && strings.TrimSpace(string(headName)) == branch.String() {
+				return op.name, nil
+			}
+		}
+	}
+	return "", nil
 }
 
 // refUpdate moves one ref from Old to New. A zero New deletes the ref; a zero

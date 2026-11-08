@@ -2,9 +2,11 @@ package tui
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/go-git/go-git/v5/plumbing"
@@ -126,9 +128,7 @@ func TestHandleEditKeyEnterSavesWhenNoCompletionSelected(t *testing.T) {
 		editFields:      make([]textinput.Model, 4),
 		completeIdx:     noCompletionIndex,
 	}
-	for i := range m.editFields {
-		m.editFields[i] = textinput.New()
-	}
+	prefillEditFields(&m)
 	m.editFields[FieldName].SetValue("new author")
 
 	updated, _ := m.handleEditKey(tea.KeyMsg{Type: tea.KeyEnter})
@@ -137,8 +137,59 @@ func TestHandleEditKeyEnterSavesWhenNoCompletionSelected(t *testing.T) {
 	if m.state != ViewList {
 		t.Fatalf("state = %v, want ViewList", m.state)
 	}
-	if len(m.editQueue) != 1 || m.editQueue[0].NewAuthor == nil || m.editQueue[0].NewAuthor.Name != "new author" {
-		t.Fatalf("editQueue = %+v, want author change", m.editQueue)
+	if len(m.editQueue) != 1 || m.editQueue[0].NewAuthor == nil || m.editQueue[0].NewAuthor.Name != "new author" || m.editQueue[0].NewDate != nil {
+		t.Fatalf("editQueue = %+v, want only an author change", m.editQueue)
+	}
+}
+
+// prefillEditFields fills the edit fields the way initEditFields does.
+func prefillEditFields(m *Model) {
+	for i := range m.editFields {
+		m.editFields[i] = textinput.New()
+	}
+	m.messageField = textarea.New()
+	commit := m.editingCommit
+	m.editFields[FieldName].SetValue(commit.AuthorName)
+	m.editFields[Email].SetValue(commit.AuthorEmail)
+	m.editFields[Date].SetValue(commit.AuthorDate.In(time.Local).Format("2006-01-02"))
+	m.editFields[Time].SetValue(commit.AuthorDate.In(time.Local).Format("15:04:05"))
+	m.messageField.SetValue(displayCommitMessage(commit.Message))
+}
+
+// Input that cannot be saved keeps the edit screen open with the reason
+// instead of queueing a different change than the one typed.
+func TestHandleEditKeyRefusesInvalidInput(t *testing.T) {
+	hash := plumbing.NewHash("1111111111111111111111111111111111111111")
+	for _, tc := range []struct {
+		field EditField
+		value string
+		want  string
+	}{
+		{Date, "2026-13-45", "invalid date"},
+		{FieldName, "Bad <Name>", "contains <"},
+		{Email, "", "email is empty"},
+	} {
+		m := Model{
+			state:           ViewEdit,
+			keys:            defaultKeyMap(),
+			editingCommit:   &gitops.CommitInfo{Hash: hash, AuthorName: "Jan", AuthorEmail: "jan@example.com", AuthorDate: time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC), Message: "old"},
+			editMap:         make(map[string]*gitops.ForgeChange),
+			selectedCommits: make(map[string]bool),
+			focusField:      Date,
+			editFields:      make([]textinput.Model, 4),
+			completeIdx:     noCompletionIndex,
+		}
+		prefillEditFields(&m)
+		m.editFields[tc.field].SetValue(tc.value)
+
+		updated, _ := m.handleEditKey(tea.KeyMsg{Type: tea.KeyEnter})
+		m = updated.(Model)
+		if m.state != ViewEdit || len(m.editQueue) != 0 || !strings.Contains(m.editErr, tc.want) {
+			t.Fatalf("%q: state %v queue %+v err %q, want to stay in edit with %q", tc.value, m.state, m.editQueue, m.editErr, tc.want)
+		}
+		if !strings.Contains(m.renderEditView(), "Cannot save") {
+			t.Fatalf("%q: edit view does not show the error", tc.value)
+		}
 	}
 }
 

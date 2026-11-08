@@ -3,48 +3,161 @@ package gitops
 import (
 	"strings"
 	"testing"
+
+	"github.com/go-git/go-git/v5/plumbing"
 )
 
-// Two backups in the same second must not overwrite each other, and
-// restoring the first must not pick up refs of the suffixed second one.
-func TestCreateFullBackupIsUniqueAndRestoreMatchesExactPrefix(t *testing.T) {
+func dropCommit(t *testing.T, rewriter *HistoryRewriter, hash string) *RewriteResult {
+	t.Helper()
+	result, err := rewriter.ApplyChanges([]ForgeChange{{OriginalHash: plumbing.NewHash(hash), Operation: ForgeDrop}})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	return result
+}
+
+// A backup records exactly the branches the rewrite moved, with their old and
+// new tips, and restoring it takes an undo backup that the default restore
+// target skips.
+func TestBackupRecordsMovedBranchesAndRestoreCanBeUndone(t *testing.T) {
 	dir := initGitRepo(t)
 	commitFile(t, dir, "a.txt", "a\n", "a")
-	first := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
+	gitOutput(t, dir, "branch", "other")
+	commitFile(t, dir, "b.txt", "b\n", "b")
+	drop := rev(t, dir, "HEAD")
+	commitFile(t, dir, "c.txt", "c\n", "c")
+	before := rev(t, dir, "HEAD")
 
 	repo, err := Open(dir)
 	if err != nil {
 		t.Fatalf("open repo: %v", err)
 	}
 	rewriter := NewHistoryRewriter(repo)
-	backupA, err := rewriter.CreateFullBackup()
-	if err != nil {
-		t.Fatalf("backup A: %v", err)
+	result := dropCommit(t, rewriter, drop)
+	after := rev(t, dir, "HEAD")
+	name := strings.TrimPrefix(result.BackupRef, backupRefRoot)
+
+	if got := rev(t, dir, result.BackupRef+"/main"); got != before {
+		t.Fatalf("backup main = %s, want %s", got, before)
 	}
-	commitFile(t, dir, "b.txt", "b\n", "b")
-	second := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
-	backupB, err := rewriter.CreateFullBackup()
-	if err != nil {
-		t.Fatalf("backup B: %v", err)
+	if got := rev(t, dir, rewrittenRefRoot+name+"/main"); got != after {
+		t.Fatalf("rewritten main = %s, want %s", got, after)
 	}
-	if backupA == backupB {
-		t.Fatalf("backups share name %s", backupA)
-	}
-	if got := strings.TrimSpace(gitOutput(t, dir, "rev-parse", backupA+"/main")); got != first {
-		t.Fatalf("backup A points at %s, want %s", got, first)
-	}
-	if got := strings.TrimSpace(gitOutput(t, dir, "rev-parse", backupB+"/main")); got != second {
-		t.Fatalf("backup B points at %s, want %s", got, second)
+	if refs := strings.TrimSpace(gitOutput(t, dir, "for-each-ref", "--format=%(refname)", result.BackupRef+"/")); refs != result.BackupRef+"/main" {
+		t.Fatalf("backup holds %q, want only main (other did not move)", refs)
 	}
 
-	restored, err := rewriter.RestoreFromBackup(backupA)
+	restored, err := rewriter.RestoreFromBackup(result.BackupRef, false)
+	if err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if got := rev(t, dir, "main"); got != before {
+		t.Fatalf("main = %s after restore, want %s", got, before)
+	}
+	if !IsRestoreBackup(restored.UndoBackup) {
+		t.Fatalf("undo backup %q is not marked as a restore backup", restored.UndoBackup)
+	}
+	if latest, err := rewriter.LatestBackup(); err != nil || latest != result.BackupRef {
+		t.Fatalf("latest backup = %q (%v), want the rewrite backup %q", latest, err, result.BackupRef)
+	}
+
+	if _, err := rewriter.RestoreFromBackup(restored.UndoBackup, false); err != nil {
+		t.Fatalf("undo restore: %v", err)
+	}
+	if got := rev(t, dir, "main"); got != after {
+		t.Fatalf("main = %s after undoing the restore, want %s", got, after)
+	}
+}
+
+// Commits made after a rewrite must not be thrown away by a plain restore;
+// force resets the branch and the undo backup still holds the new work.
+func TestRestoreSkipsBranchesThatMovedSinceTheRewrite(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "a")
+	commitFile(t, dir, "b.txt", "b\n", "b")
+	drop := rev(t, dir, "HEAD")
+	commitFile(t, dir, "c.txt", "c\n", "c")
+	before := rev(t, dir, "HEAD")
+
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	rewriter := NewHistoryRewriter(repo)
+	result := dropCommit(t, rewriter, drop)
+	commitFile(t, dir, "work.txt", "work\n", "work after rewrite")
+	work := rev(t, dir, "HEAD")
+
+	plan, err := rewriter.PlanRestore(result.BackupRef, false)
+	if err != nil {
+		t.Fatalf("plan restore: %v", err)
+	}
+	if len(plan.Moves) != 0 || len(plan.Skipped) != 1 || plan.Skipped[0].Ref != "refs/heads/main" || !strings.Contains(plan.Skipped[0].Reason, "after the backup") {
+		t.Fatalf("plan = moves %+v skipped %+v, want main skipped as moved", plan.Moves, plan.Skipped)
+	}
+	if restored, err := rewriter.Restore(plan); err != nil || restored.UndoBackup != "" {
+		t.Fatalf("restore without moves = %+v, %v; want no undo backup", restored, err)
+	}
+	if got := rev(t, dir, "main"); got != work {
+		t.Fatalf("main = %s, want the new work %s kept", got, work)
+	}
+
+	restored, err := rewriter.RestoreFromBackup(result.BackupRef, true)
+	if err != nil {
+		t.Fatalf("forced restore: %v", err)
+	}
+	if got := rev(t, dir, "main"); got != before {
+		t.Fatalf("main = %s after forced restore, want %s", got, before)
+	}
+	if got := rev(t, dir, restored.UndoBackup+"/main"); got != work {
+		t.Fatalf("undo backup main = %s, want the overwritten work %s", got, work)
+	}
+}
+
+// Backups written by older versions carry no rewritten tips; restoring them
+// keeps resetting every branch they hold.
+func TestRestoreLegacyBackupResetsEveryBranch(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "a")
+	first := rev(t, dir, "HEAD")
+	commitFile(t, dir, "b.txt", "b\n", "b")
+	gitOutput(t, dir, "update-ref", backupRefRoot+"20200101-000000/main", first)
+
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	restored, err := NewHistoryRewriter(repo).RestoreFromBackup(backupRefRoot+"20200101-000000", false)
 	if err != nil {
 		t.Fatalf("restore: %v", err)
 	}
 	if len(restored.Restored) != 1 || restored.Restored[0] != "refs/heads/main" {
-		t.Fatalf("restored = %v, want only refs/heads/main", restored.Restored)
+		t.Fatalf("restored = %v, want refs/heads/main", restored.Restored)
 	}
-	if got := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "refs/heads/main")); got != first {
+	if got := rev(t, dir, "main"); got != first {
 		t.Fatalf("main = %s after restore, want %s", got, first)
+	}
+}
+
+// Two backups in the same second must get distinct names.
+func TestUniqueBackupPrefixNeverReusesAName(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "a")
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	rewriter := NewHistoryRewriter(repo)
+	first, err := rewriter.uniqueBackupPrefix("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitOutput(t, dir, "update-ref", first+"/main", "HEAD")
+	second, err := rewriter.uniqueBackupPrefix("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatalf("second backup reuses %s", first)
 	}
 }

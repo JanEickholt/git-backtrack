@@ -1,0 +1,174 @@
+package tool
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// runRaw runs a command and decodes whatever JSON it printed.
+func runRaw(t *testing.T, args ...string) (int, map[string]any, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	status := Run(args, &stdout, &stderr)
+	var decoded map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &decoded); err != nil {
+		t.Fatalf("%v: stdout is not JSON (%v): %q", args, err, stdout.String())
+	}
+	return status, decoded, stderr.String()
+}
+
+func firstErrorCode(response map[string]any) string {
+	errs, _ := response["errors"].([]any)
+	if len(errs) == 0 {
+		return ""
+	}
+	first, _ := errs[0].(map[string]any)
+	code, _ := first["code"].(string)
+	return code
+}
+
+// Invocation errors are JSON on stdout with exit status 2, never Go usage text
+// and never a silently different command.
+func TestInvocationErrorsAreJSONWithStatus2(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "a")
+	for _, tc := range []struct {
+		args []string
+		code string
+	}{
+		{[]string{"lsit", "--json"}, "unknown_command"},
+		{[]string{"list", "--path", dir, "--limit", "abc"}, "invalid_flag"},
+		{[]string{"list", "--path", dir, "--bogus"}, "invalid_flag"},
+		{[]string{"list", "--path", dir, "abc"}, "invalid_flag"},
+		{[]string{"list", "--path", dir, "2", "3"}, "invalid_flag"},
+		{[]string{"validate", "--path", dir, "plan.json"}, "invalid_flag"},
+		{[]string{"validate", "--path", dir}, "missing_plan"},
+		{[]string{"validate", "--path", dir, "--plan", filepath.Join(dir, "missing.json")}, "read_plan_failed"},
+		{[]string{"list", "--path", dir, "--email", "("}, "invalid_email_filter"},
+	} {
+		status, response, stderr := runRaw(t, tc.args...)
+		if status != 2 || firstErrorCode(response) != tc.code || stderr != "" {
+			t.Errorf("%v: status %d code %q stderr %q, want status 2 code %s and no stderr", tc.args, status, firstErrorCode(response), stderr, tc.code)
+		}
+	}
+}
+
+// A bare number is a limit only when it is not some flag's value.
+func TestListPositionalLimitNeverTakesFlagValues(t *testing.T) {
+	dir := initGitRepo(t)
+	for _, name := range []string{"a", "b", "c"} {
+		commitFile(t, dir, name+".txt", name+"\n", name)
+	}
+	if response := runListResponse(t, dir, "--offset", "1"); response.Offset != 1 || len(response.Commits) != 2 {
+		t.Fatalf("--offset 1: offset %d with %d commits, want offset 1 and 2 commits", response.Offset, len(response.Commits))
+	}
+	if response := runListResponse(t, dir, "--author", "42"); !response.OK || response.Total != 0 {
+		t.Fatalf("--author 42: ok %v total %d, want no matching commits", response.OK, response.Total)
+	}
+	if response := runListResponse(t, dir, "2", "--limit", "1"); response.Limit != 1 || len(response.Commits) != 1 {
+		t.Fatalf("explicit --limit must win over a bare number, got limit %d", response.Limit)
+	}
+}
+
+// --author and --email narrow each other; --email only looks at the email.
+func TestListAuthorAndEmailFiltersCombine(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFileWithIdentityDate(t, dir, "a.txt", "a\n", "alice", "Alice", "alice@example.com", "2024-01-01T12:00:00Z")
+	commitFileWithIdentityDate(t, dir, "b.txt", "b\n", "bob", "Bob", "bob@example.org", "2024-01-02T12:00:00Z")
+	commitFileWithIdentityDate(t, dir, "c.txt", "c\n", "bob at alice", "Bob", "bob@example.com", "2024-01-03T12:00:00Z")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--author", "Alice", "--email", "bob"}, ""},
+		{[]string{"--author", "Bob", "--email", `example\.com$`}, "bob at alice"},
+		{[]string{"--email", "BOB@EXAMPLE.ORG"}, "bob"},
+		{[]string{"--email", "alice"}, "alice"},
+	} {
+		response := runListResponse(t, dir, append(tc.args, "--all")...)
+		subjects := make([]string, len(response.Commits))
+		for i, commit := range response.Commits {
+			subjects[i] = commit.Subject
+		}
+		if got := strings.Join(subjects, ","); got != tc.want || response.Total != len(subjects) {
+			t.Errorf("%v: subjects %q total %d, want %q", tc.args, got, response.Total, tc.want)
+		}
+	}
+}
+
+func TestValidateRejectsPlanWithoutOperationsAndBrokenIdentities(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "a")
+	headHash := head(t, dir)
+
+	planPath := filepath.Join(dir, "plan.json")
+	if err := os.WriteFile(planPath, []byte(`{"version":1,"ref":"main","expected_head":"`+headHash+`"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if status, response, _ := runRaw(t, "validate", "--path", dir, "--plan", planPath); status != 1 || firstErrorCode(response) != "missing_operations" {
+		t.Fatalf("plan without operations: status %d code %q, want 1 missing_operations", status, firstErrorCode(response))
+	}
+
+	for _, name := range []string{"Evil\ncommitter Mallory <m@x> 1 +0000", "Bad <Name>", "  "} {
+		status, response := validateRaw(t, dir, Plan{Version: 1, Ref: "main", ExpectedHead: headHash, Operations: []PlanOperation{{Op: "edit", Hash: headHash, AuthorName: stringPtr(name), AuthorEmail: stringPtr("e@example.com")}}})
+		if status != 1 || len(response.Errors) != 1 || response.Errors[0].Code != "invalid_author_identity" {
+			t.Fatalf("author %q: status %d errors %+v, want invalid_author_identity", name, status, response.Errors)
+		}
+	}
+}
+
+// restore keeps commits made after the rewrite unless forced, and reports an
+// undo backup whenever it moves a branch.
+func TestRestoreProtectsNewWorkAndReportsUndoBackup(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "a")
+	commitFile(t, dir, "b.txt", "b\n", "b")
+	original := head(t, dir)
+	planPath := writePlan(t, dir, Plan{Version: 1, Ref: "main", ExpectedHead: original, Operations: []PlanOperation{{Op: "edit", Hash: original, Message: stringPtr("b2")}}})
+	if status, response, _ := runRaw(t, "apply", "--path", dir, "--plan", planPath, "--yes"); status != 0 {
+		t.Fatalf("apply: %v", response)
+	}
+	commitFile(t, dir, "work.txt", "work\n", "work")
+	work := head(t, dir)
+
+	status, response, _ := runRaw(t, "restore", "--path", dir, "--yes")
+	if status != 1 || firstErrorCode(response) != "nothing_restored" || !strings.Contains(string(mustJSON(t, response["warnings"])), "branch_not_restored") {
+		t.Fatalf("restore over new work: status %d response %v, want nothing_restored with branch_not_restored", status, response)
+	}
+	if now := head(t, dir); now != work {
+		t.Fatalf("HEAD moved to %s, want the new work %s kept", now, work)
+	}
+
+	status, response, _ = runRaw(t, "restore", "--path", dir, "--yes", "--force")
+	undo, _ := response["undo_backup_ref"].(string)
+	if status != 0 || undo == "" || head(t, dir) != original {
+		t.Fatalf("forced restore: status %d response %v head %s, want HEAD %s and an undo backup", status, response, head(t, dir), original)
+	}
+
+	var backups BackupsResponse
+	var stdout bytes.Buffer
+	Run([]string{"backups", "--path", dir}, &stdout, &bytes.Buffer{})
+	if err := json.Unmarshal(stdout.Bytes(), &backups); err != nil {
+		t.Fatal(err)
+	}
+	kinds := make([]string, len(backups.Backups))
+	for i, backup := range backups.Backups {
+		kinds[i] = backup.Kind
+	}
+	if strings.Join(kinds, ",") != "rewrite,restore" || backups.Backups[1].Ref != undo {
+		t.Fatalf("backups = %+v, want the rewrite backup then the undo backup %s", backups.Backups, undo)
+	}
+}
+
+func mustJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -111,8 +112,11 @@ type ApplyResponse struct {
 }
 
 type BackupEntry struct {
-	Name      string `json:"name"`
-	Ref       string `json:"ref"`
+	Name string `json:"name"`
+	Ref  string `json:"ref"`
+	// Kind is "rewrite" for backups taken by apply and "restore" for the
+	// undo backups taken by restore.
+	Kind      string `json:"kind"`
 	CreatedAt string `json:"created_at,omitempty"`
 }
 
@@ -123,11 +127,14 @@ type BackupsResponse struct {
 }
 
 type RestoreResponse struct {
-	OK           bool      `json:"ok"`
-	BackupRef    string    `json:"backup_ref,omitempty"`
-	RestoredRefs []string  `json:"restored_refs,omitempty"`
-	Warnings     []Warning `json:"warnings,omitempty"`
-	Errors       []Error   `json:"errors,omitempty"`
+	OK        bool   `json:"ok"`
+	BackupRef string `json:"backup_ref,omitempty"`
+	// UndoBackupRef holds the restored branches as they were before this
+	// restore; restoring it undoes the restore.
+	UndoBackupRef string    `json:"undo_backup_ref,omitempty"`
+	RestoredRefs  []string  `json:"restored_refs,omitempty"`
+	Warnings      []Warning `json:"warnings,omitempty"`
+	Errors        []Error   `json:"errors,omitempty"`
 }
 
 type HelpResponse struct {
@@ -143,6 +150,7 @@ type HelpResponse struct {
 	ResponseShapes      map[string]string `json:"response_shapes"`
 	ErrorCodes          []string          `json:"error_codes"`
 	WarningCodes        []string          `json:"warning_codes"`
+	ExitCodes           map[string]string `json:"exit_codes"`
 	SafetyNotes         []string          `json:"safety_notes"`
 	RecommendedSequence []string          `json:"recommended_sequence"`
 }
@@ -187,19 +195,10 @@ type validationResult struct {
 	errors   []Error
 }
 
-func IsCommand(name string) bool {
-	switch name {
-	case "help", "list", "validate", "apply", "backups", "restore":
-		return true
-	default:
-		return false
-	}
-}
-
 func Run(args []string, stdout io.Writer, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "missing tool command")
-		return 2
+		status, _ := invalidInvocation(stdout, args, "unknown_command", "missing command; run git-backtrack help --json")
+		return status
 	}
 
 	switch args[0] {
@@ -216,27 +215,24 @@ func Run(args []string, stdout io.Writer, stderr io.Writer) int {
 	case "restore":
 		return runRestore(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "unknown tool command %q\n", args[0])
-		return 2
+		status, _ := invalidInvocation(stdout, args, "unknown_command", fmt.Sprintf("unknown command %q; run git-backtrack help --json", args[0]))
+		return status
 	}
 }
 
 func runHelp(args []string, stdout io.Writer, stderr io.Writer) int {
 	fs := flag.NewFlagSet("help", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	_ = fs.Bool("json", true, "emit JSON")
 	compact := fs.Bool("compact", false, "emit JSON on a single line")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if status, done := parseFlags(fs, args, stdout, nil); done {
+		return status
 	}
 	writeJSON(stdout, toolHelp(), *compact)
 	return 0
 }
 
 func runList(args []string, stdout io.Writer, stderr io.Writer) int {
-	args = normalizeListArgs(args)
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	repoPath := fs.String("path", ".", "path to git repository")
 	refArg := fs.String("ref", "", "ref or branch to list, defaults to HEAD")
 	limit := fs.Int("limit", defaultListLimit, "maximum number of newest commits to return (0 or negative disables the limit)")
@@ -249,14 +245,27 @@ func runList(args []string, stdout io.Writer, stderr io.Writer) int {
 	after := fs.String("after", "", "alias for --since")
 	until := fs.String("until", "", "only commits on or before this date/time")
 	before := fs.String("before", "", "alias for --until")
-	author := fs.String("author", "", "only commits whose author name/email matches this pattern")
-	email := fs.String("email", "", "only commits whose author email matches this pattern")
+	author := fs.String("author", "", "only commits whose author \"Name <email>\" matches this git regular expression")
+	email := fs.String("email", "", "only commits whose author email matches this regular expression (case-insensitive); combines with --author")
 	mail := fs.String("mail", "", "alias for --email")
 	fields := fs.String("fields", "", "comma-separated projection of commit fields (hash, short_hash, parents, author_name, author_email, author_date, subject, message, additions, deletions); omitted keys stay out of the response; requesting additions/deletions implies --stats")
 	_ = fs.Bool("json", true, "emit JSON")
 	compact := fs.Bool("compact", false, "emit JSON on a single line")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	// A bare number is shorthand for --limit (list 20); an explicit --limit wins.
+	var positionalLimit *int
+	takeLimit := func(arg string) error {
+		parsed, err := strconv.Atoi(arg)
+		if err != nil || positionalLimit != nil {
+			return fmt.Errorf("unexpected argument %q (a single bare number sets --limit)", arg)
+		}
+		positionalLimit = &parsed
+		return nil
+	}
+	if status, done := parseFlags(fs, args, stdout, takeLimit); done {
+		return status
+	}
+	if positionalLimit != nil && !flagSet(fs, "limit") {
+		*limit = *positionalLimit
 	}
 	fields2 := strings.TrimSpace(*fields)
 	var projection fieldProjection
@@ -291,7 +300,7 @@ func runList(args []string, stdout io.Writer, stderr io.Writer) int {
 	}
 
 	effectiveLimit, effectiveOffset, remaining, truncated := listWindow(total, *limit, *offset, *all)
-	commits, err := listCommitsForResponse(repo, ref, includeStats, effectiveLimit, effectiveOffset, *all, filter)
+	commits, err := repo.ListCommitsFromRefWindowWithStats(ref, includeStats, effectiveLimit, effectiveOffset, filter)
 	if err != nil {
 		writeJSON(stdout, ListResponse{OK: false, Ref: ref, Head: refHash, Errors: []Error{errorObject("list_commits_failed", err.Error())}}, *compact)
 		return 1
@@ -304,42 +313,6 @@ func runList(args []string, stdout io.Writer, stderr io.Writer) int {
 	}
 	writeJSON(stdout, ListResponse{OK: true, Ref: ref, Head: refHash, Branch: branch, Total: total, Limit: effectiveLimit, Offset: effectiveOffset, Remaining: remaining, Truncated: truncated, Commits: jsonCommits(commits, includeStats)}, *compact)
 	return 0
-}
-
-func parsePositionalLimit(value string) (int, error) {
-	parsed, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil {
-		return 0, fmt.Errorf("positional limit %q is not an integer", value)
-	}
-	return parsed, nil
-}
-
-func normalizeListArgs(args []string) []string {
-	if hasListLimitFlag(args) {
-		return args
-	}
-	normalized := make([]string, 0, len(args)+1)
-	limitSet := false
-	for _, arg := range args {
-		if !limitSet && !strings.HasPrefix(arg, "-") {
-			if parsed, err := parsePositionalLimit(arg); err == nil {
-				normalized = append(normalized, "--limit", strconv.Itoa(parsed))
-				limitSet = true
-				continue
-			}
-		}
-		normalized = append(normalized, arg)
-	}
-	return normalized
-}
-
-func hasListLimitFlag(args []string) bool {
-	for _, arg := range args {
-		if arg == "--limit" || arg == "-limit" || strings.HasPrefix(arg, "--limit=") || strings.HasPrefix(arg, "-limit=") {
-			return true
-		}
-	}
-	return false
 }
 
 func listWindow(total int, limit int, offset int, all bool) (effectiveLimit int, effectiveOffset int, remaining int, truncated bool) {
@@ -369,6 +342,9 @@ type listFilterError struct {
 
 func buildListFilter(date string, dateRange string, since string, until string, author string, email string) (gitops.LogFilter, *listFilterError) {
 	filter := gitops.LogFilter{Author: strings.TrimSpace(author), Email: strings.TrimSpace(email)}
+	if _, err := filter.EmailPattern(); err != nil {
+		return filter, &listFilterError{code: "invalid_email_filter", message: err.Error()}
+	}
 	if strings.TrimSpace(date) != "" && strings.TrimSpace(dateRange) != "" {
 		return filter, &listFilterError{code: "invalid_date_filter", message: "--date and --date-range cannot be combined"}
 	}
@@ -397,7 +373,7 @@ func buildListFilter(date string, dateRange string, since string, until string, 
 		filter.Before = end
 		return filter, nil
 	}
-	filter.Since = normalizeSince(strings.TrimSpace(since))
+	filter.Since = strings.TrimSpace(since)
 	filter.Before = normalizeUntil(strings.TrimSpace(until))
 	return filter, nil
 }
@@ -426,10 +402,6 @@ func parseDateRange(value string) (string, string, error) {
 	return start, end, nil
 }
 
-func normalizeSince(value string) string {
-	return value
-}
-
 func normalizeUntil(value string) string {
 	if _, end, err := dayRange(value); err == nil {
 		return end
@@ -446,22 +418,14 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func listCommitsForResponse(repo *gitops.Repository, ref string, includeStats bool, limit int, offset int, all bool, filter gitops.LogFilter) ([]gitops.CommitInfo, error) {
-	if all {
-		return repo.ListCommitsFromRefWindowWithStats(ref, includeStats, 0, 0, filter)
-	}
-	return repo.ListCommitsFromRefWindowWithStats(ref, includeStats, limit, offset, filter)
-}
-
 func runValidate(args []string, stdout io.Writer, stderr io.Writer) int {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	repoPath := fs.String("path", ".", "path to git repository")
 	planPath := fs.String("plan", "", "path to JSON plan")
 	_ = fs.Bool("json", true, "emit JSON")
 	compact := fs.Bool("compact", false, "emit JSON on a single line")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if status, done := parseFlags(fs, args, stdout, nil); done {
+		return status
 	}
 
 	result, status := validatePlanFromPath(*repoPath, *planPath)
@@ -471,15 +435,14 @@ func runValidate(args []string, stdout io.Writer, stderr io.Writer) int {
 
 func runApply(args []string, stdout io.Writer, stderr io.Writer) int {
 	fs := flag.NewFlagSet("apply", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	repoPath := fs.String("path", ".", "path to git repository")
 	planPath := fs.String("plan", "", "path to JSON plan")
 	yes := fs.Bool("yes", false, "apply the history rewrite")
 	allowUnsigned := fs.Bool("allow-unsigned", false, "leave commits unsigned when commit.gpgsign is on but no key exists for their author")
 	_ = fs.Bool("json", true, "emit JSON")
 	compact := fs.Bool("compact", false, "emit JSON on a single line")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if status, done := parseFlags(fs, args, stdout, nil); done {
+		return status
 	}
 
 	result, status := validatePlanFromPath(*repoPath, *planPath)
@@ -542,12 +505,11 @@ func planErrorObject(err *gitops.PlanError) Error {
 
 func runBackups(args []string, stdout io.Writer, stderr io.Writer) int {
 	fs := flag.NewFlagSet("backups", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	repoPath := fs.String("path", ".", "path to git repository")
 	_ = fs.Bool("json", true, "emit JSON")
 	compact := fs.Bool("compact", false, "emit JSON on a single line")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if status, done := parseFlags(fs, args, stdout, nil); done {
+		return status
 	}
 
 	repo, err := gitops.Open(*repoPath)
@@ -568,15 +530,15 @@ func runBackups(args []string, stdout io.Writer, stderr io.Writer) int {
 
 func runRestore(args []string, stdout io.Writer, stderr io.Writer) int {
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 	repoPath := fs.String("path", ".", "path to git repository")
 	yes := fs.Bool("yes", false, "confirm history rewrite")
+	force := fs.Bool("force", false, "also reset branches that moved or were deleted after the backup")
 	backupArg := fs.String("backup", "", "backup name or full ref to restore")
 	refArg := fs.String("ref", "", "branch to checkout after restore")
 	_ = fs.Bool("json", true, "emit JSON")
 	compact := fs.Bool("compact", false, "emit JSON on a single line")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if status, done := parseFlags(fs, args, stdout, nil); done {
+		return status
 	}
 
 	if !*yes {
@@ -604,21 +566,28 @@ func runRestore(args []string, stdout io.Writer, stderr io.Writer) int {
 		}
 	}
 
-	restored, err := rewriter.RestoreFromBackup(backupPrefix)
+	restored, err := rewriter.RestoreFromBackup(backupPrefix, *force)
 	if err != nil {
 		writeJSON(stdout, RestoreResponse{OK: false, BackupRef: backupPrefix, Errors: []Error{errorObject("restore_failed", err.Error())}}, *compact)
 		return 1
 	}
-	warnings := skippedRefWarnings(restored.Skipped)
+	warnings := make([]Warning, 0, len(restored.Skipped))
+	for _, ref := range restored.Skipped {
+		warnings = append(warnings, Warning{Code: "branch_not_restored", Message: ref.Ref + " was not restored: " + ref.Reason})
+	}
+	if len(restored.Restored) == 0 {
+		writeJSON(stdout, RestoreResponse{OK: false, BackupRef: backupPrefix, Warnings: warnings, Errors: []Error{errorObject("nothing_restored", "no branch of the backup was restored; see warnings")}}, *compact)
+		return 1
+	}
 
 	if *refArg != "" {
 		if err := repo.SwitchBranch(*refArg); err != nil {
-			writeJSON(stdout, RestoreResponse{OK: false, BackupRef: backupPrefix, RestoredRefs: restored.Restored, Warnings: warnings, Errors: []Error{errorObject("ref_not_checked_out", err.Error())}}, *compact)
+			writeJSON(stdout, RestoreResponse{OK: false, BackupRef: backupPrefix, UndoBackupRef: restored.UndoBackup, RestoredRefs: restored.Restored, Warnings: warnings, Errors: []Error{errorObject("ref_not_checked_out", err.Error())}}, *compact)
 			return 1
 		}
 	}
 
-	writeJSON(stdout, RestoreResponse{OK: true, BackupRef: backupPrefix, RestoredRefs: restored.Restored, Warnings: warnings}, *compact)
+	writeJSON(stdout, RestoreResponse{OK: true, BackupRef: backupPrefix, UndoBackupRef: restored.UndoBackup, RestoredRefs: restored.Restored, Warnings: warnings}, *compact)
 	return 0
 }
 
@@ -640,11 +609,11 @@ func toolHelp() HelpResponse {
 		},
 		Commands: []CommandHelp{
 			{Name: "help", Usage: "git-backtrack help --json", Description: "Print this machine-readable tool contract.", Flags: []string{"--json", "--compact"}},
-			{Name: "list", Usage: "git-backtrack list --path . --json [--ref main] [--limit N] [--offset N] [--date YYYY-MM-DD] [--date-range YYYY-MM-DD..YYYY-MM-DD] [--author PATTERN] [--email PATTERN] [--stats] [--fields hash,author_date,...] [--all]", Description: "List commits reachable from a ref and return current head metadata. Only commits reachable from the ref you name are returned; backup refs appear only when explicitly named via --ref. Defaults to the 5 newest commits; pass --offset to skip newer ones, date/author filters to narrow results, --stats for additions/deletions, --fields to project only the keys you need (smaller responses), or --all / --limit 0 for every reachable commit.", Flags: []string{"--path <repo>", "--ref <ref-or-branch>", "--limit <n>", "--offset <n>", "--date <yyyy-mm-dd>", "--date-range <yyyy-mm-dd..yyyy-mm-dd>", "--since <date>", "--after <date>", "--until <date>", "--before <date>", "--author <pattern>", "--email <pattern>", "--mail <pattern>", "--stats", "--fields <name,name>", "--all", "--json", "--compact"}},
+			{Name: "list", Usage: "git-backtrack list --path . --json [--ref main] [--limit N] [--offset N] [--date YYYY-MM-DD] [--date-range YYYY-MM-DD..YYYY-MM-DD] [--author PATTERN] [--email PATTERN] [--stats] [--fields hash,author_date,...] [--all]", Description: "List commits reachable from a ref, newest first in topological order, and return current head metadata. Only commits reachable from the ref you name are returned; backup refs appear only when explicitly named via --ref. Defaults to the 5 newest commits; a bare number is shorthand for --limit. Pass --offset to skip newer ones, date/author filters to narrow results (--author is a git regular expression matched against \"Name <email>\", --email a case-insensitive regular expression matched against the email alone; given together a commit must match both), --stats for additions/deletions, --fields to project only the keys you need (smaller responses), or --all / --limit 0 for every reachable commit.", Flags: []string{"--path <repo>", "--ref <ref-or-branch>", "--limit <n>", "--offset <n>", "--date <yyyy-mm-dd>", "--date-range <yyyy-mm-dd..yyyy-mm-dd>", "--since <date>", "--after <date>", "--until <date>", "--before <date>", "--author <pattern>", "--email <pattern>", "--mail <pattern>", "--stats", "--fields <name,name>", "--all", "--json", "--compact"}},
 			{Name: "validate", Usage: "git-backtrack validate --path . --plan plan.json --json", Description: "Validate a rewrite plan and return normalized resolved operations. The whole rewrite is replayed in memory (no commit is written, no ref moves), so replay conflicts and structural problems are reported here; this may leave unreferenced tree objects that git gc prunes.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact"}},
 			{Name: "apply", Usage: "git-backtrack apply --path . --plan plan.json --json --yes [--allow-unsigned]", Description: "Validate then apply a rewrite plan to the plan's local branch (it does not have to be checked out; if it is, the index and working tree follow). Requires --yes and creates a backup for real rewrites. Other local branches whose tip is a rewritten commit move along. Rewritten commits are signed per git config (commit.gpgsign, user.signingkey, gpg.format) or per-email keys from `git-backtrack auth set`; if a required signature cannot be made, apply fails with signing_failed and no ref moves. --allow-unsigned instead leaves commits whose author has no key unsigned and reports them as unsigned_commit warnings.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact", "--yes", "--allow-unsigned"}},
-			{Name: "backups", Usage: "git-backtrack backups --path . --json", Description: "List all backtrack backup refs in the repository.", Flags: []string{"--path <repo>", "--json", "--compact"}},
-			{Name: "restore", Usage: "git-backtrack restore --path . --json --yes [--backup <name-or-ref>] [--ref <branch>]", Description: "Restore branch refs from a backup. Requires --yes. Defaults to the latest backup when --backup is omitted.", Flags: []string{"--path <repo>", "--json", "--compact", "--yes", "--backup <name-or-ref>", "--ref <branch>"}},
+			{Name: "backups", Usage: "git-backtrack backups --path . --json", Description: "List all backups, oldest first. kind is rewrite for backups taken by apply and restore for the undo backups taken by restore.", Flags: []string{"--path <repo>", "--json", "--compact"}},
+			{Name: "restore", Usage: "git-backtrack restore --path . --json --yes [--backup <name-or-ref>] [--force] [--ref <branch>]", Description: "Set the branches a backup holds back to their backed-up commits, in one atomic transaction. Requires --yes. Defaults to the latest rewrite backup when --backup is omitted. A branch is only reset while it still points where the rewrite left it; branches that got new commits, were reset or deleted after the backup are skipped with branch_not_restored unless --force is given. Every restore that moves a branch first saves the moved branches as a restore backup (undo_backup_ref); restoring that backup undoes the restore. Fails with nothing_restored when no branch of the backup could be restored.", Flags: []string{"--path <repo>", "--json", "--compact", "--yes", "--backup <name-or-ref>", "--force", "--ref <branch>"}},
 		},
 		HashRules: HashRules{
 			MinimumPrefixLength: minHashPrefixLength,
@@ -655,10 +624,10 @@ func toolHelp() HelpResponse {
 			Version:      "integer, required, must be 1",
 			Ref:          "string, required, a local branch, e.g. refs/heads/main or main",
 			ExpectedHead: "string, required, full 40-character head hash from list output",
-			Operations:   "array, required, contains edit/drop/fold operations",
+			Operations:   "array, required, contains edit/drop/fold/smart_adjust/distribute operations; an empty array is a no-op plan",
 		},
 		OperationSchemas: []OperationSchema{
-			{Op: "edit", Required: []string{"op", "hash"}, Optional: []string{"author_name", "author_email", "author_date", "committer_date", "message"}, Description: "Edit metadata/message for one commit. author_name and author_email must be supplied together. Dates must be RFC3339. When author_date changes without committer_date, the committer date is set to author date plus a deterministic 60-150s offset derived from the original hash; an explicit committer_date overrides that."},
+			{Op: "edit", Required: []string{"op", "hash"}, Optional: []string{"author_name", "author_email", "author_date", "committer_date", "message"}, Description: "Edit metadata/message for one commit. author_name and author_email must be supplied together; they must be non-empty and free of <, >, line breaks and NUL bytes (invalid_author_identity), and surrounding whitespace is dropped. The committer name and email follow the new author only when the original commit was committed by its author; a commit someone else committed keeps its committer. Dates must be RFC3339. When author_date changes without committer_date, the committer date is set to author date plus a deterministic 60-150s offset derived from the original hash; an explicit committer_date overrides that."},
 			{Op: "drop", Required: []string{"op", "hash"}, Description: "Drop one commit; every descendant is replayed without its change, including across merges. Dropping the root makes its child the new root. Dropping a merge commit removes everything it merged in (merge_dropped warning); a merge whose merged-in commits are all dropped disappears (merge_emptied warning)."},
 			{Op: "fold", Required: []string{"op", "hashes", "anchor"}, Description: "Fold multiple commits into one at the position of the oldest member. hashes must contain at least two non-merge commits on one line of history (each an ancestor of the next, merges in between are fine); anchor must be one of hashes and provides author/date/message metadata."},
 			{Op: "smart_adjust", Required: []string{"op", "hashes", "adjustment"}, Description: "Adjust selected commit author dates with the same weighted distribution as the TUI smart adjust field. adjustment accepts +10h, -30m, 1d, or compound values like 1h +30m."},
@@ -680,8 +649,9 @@ func toolHelp() HelpResponse {
 			"list":     "{ok, ref, head, branch, total, limit, offset, remaining, truncated, commits[], errors[]}; with --fields each commit object contains only the requested keys",
 			"validate": "{ok, ref, head, summary{commits_affected, commits_rewritten, dates_changed, before{min,max}, after{min,max}}, resolved_operations[], warnings[], errors[]}",
 			"apply":    "{ok, ref, head (pre-rewrite tip), new_head (tip after rewrite), summary, backup_ref, changed_refs{old_hash: new_hash, a dropped commit maps to the commit now in its place and a dropped root to \"\"}, updated_refs[], warnings[], errors[]}",
-			"backups":  "{ok, backups[{name, ref, created_at}], errors[]}",
-			"restore":  "{ok, backup_ref, restored_refs[], warnings[], errors[]}",
+			"backups":  "{ok, backups[{name, ref, kind, created_at}], errors[]}",
+			"restore":  "{ok, backup_ref, undo_backup_ref, restored_refs[], warnings[], errors[]}",
+			"failure":  "{ok: false, errors[]} for invocation errors (unknown_command, invalid_flag)",
 		},
 		ErrorCodes: []string{
 			"ambiguous_hash",
@@ -704,13 +674,16 @@ func toolHelp() HelpResponse {
 			"hash_not_reachable",
 			"invalid_adjustment",
 			"invalid_author_date",
+			"invalid_author_identity",
 			"invalid_committer_date",
 			"invalid_date",
 			"invalid_date_filter",
 			"invalid_date_range",
 			"invalid_days",
 			"invalid_distribute_schedule",
+			"invalid_email_filter",
 			"invalid_field",
+			"invalid_flag",
 			"invalid_hash",
 			"invalid_per_day_hours",
 			"invalid_start_date",
@@ -719,10 +692,13 @@ func toolHelp() HelpResponse {
 			"list_commits_failed",
 			"missing_expected_head",
 			"missing_hash",
+			"missing_operations",
 			"missing_plan",
 			"missing_ref",
 			"no_backups_found",
+			"nothing_restored",
 			"open_repository_failed",
+			"operation_in_progress",
 			"plan_failed",
 			"read_plan_failed",
 			"ref_not_branch",
@@ -733,11 +709,13 @@ func toolHelp() HelpResponse {
 			"schedule_capacity_exceeded",
 			"signing_failed",
 			"smart_adjust_requires_multiple_commits",
+			"unknown_command",
 			"unknown_operation",
 			"unsupported_plan_version",
 		},
 		WarningCodes: []string{
 			"branch_not_moved",
+			"branch_not_restored",
 			"committer_matches_author",
 			"date_after_child",
 			"date_before_parent",
@@ -747,11 +725,17 @@ func toolHelp() HelpResponse {
 			"tag_not_moved",
 			"unsigned_commit",
 		},
+		ExitCodes: map[string]string{
+			"0": "success (ok is true)",
+			"1": "the request was understood but refused or failed: plan errors, replay conflicts, missing --yes, repository or git failures",
+			"2": "invalid invocation: unknown command, unknown flag or malformed flag value, unexpected argument, missing or unreadable --plan file, malformed plan JSON, invalid list filter or field",
+		},
 		SafetyNotes: []string{
 			"apply refuses to run without --yes.",
 			"apply validates the plan, including a full in-memory replay, before rewriting history.",
-			"apply rewrites the plan's local branch; a detached HEAD, a non-branch ref or a branch checked out in another worktree is refused.",
-			"apply creates refs/backtrack-backup/* before real rewrites and moves every ref in one atomic transaction (recorded in the reflog), so either all branches move or none.",
+			"apply rewrites the plan's local branch; a detached HEAD, a non-branch ref, a branch checked out in another worktree, and a merge, cherry-pick, revert, rebase or bisect in progress on the branch (operation_in_progress) are refused.",
+			"apply moves every ref in one atomic transaction (recorded in the reflog) that also records a backup: refs/backtrack-backup/<name>/<branch> holds each moved branch's old commit and refs/backtrack-rewritten/<name>/<branch> its new one. Either all branches move and the backup exists, or nothing changes.",
+			"restore only resets branches that still point where the rewrite left them unless --force is given, and saves the branches it moves as an undo backup first.",
 			"Replays never run git hooks and keep commit messages byte for byte.",
 			"Tags are never moved; tag_not_moved warns when a tag points at a rewritten commit.",
 			"restore refuses to run without --yes.",
@@ -777,12 +761,12 @@ func validatePlanFromPath(repoPath string, planPath string) (validationResult, i
 	var result validationResult
 	if planPath == "" {
 		result.errors = append(result.errors, errorObject("missing_plan", "--plan is required"))
-		return result, 1
+		return result, 2
 	}
 	plan, err := readPlan(planPath)
 	if err != nil {
 		result.errors = append(result.errors, errorObject("read_plan_failed", err.Error()))
-		return result, 1
+		return result, 2
 	}
 	repo, err := gitops.Open(repoPath)
 	if err != nil {
@@ -806,6 +790,9 @@ func validatePlan(repo *gitops.Repository, plan Plan) validationResult {
 	}
 	if strings.TrimSpace(plan.ExpectedHead) == "" {
 		result.errors = append(result.errors, errorObject("missing_expected_head", "plan expected_head is required"))
+	}
+	if plan.Operations == nil {
+		result.errors = append(result.errors, errorObject("missing_operations", "plan operations is required (an empty array is a no-op plan)"))
 	}
 	if len(result.errors) > 0 {
 		return result
@@ -881,7 +868,7 @@ func rewriteWarnings(plan *gitops.RewritePlan) []Warning {
 		warnings = append(warnings, Warning{Code: "merge_dropped", Message: fmt.Sprintf("dropping this merge also removes the %d commit(s) it merged in from %s", plan.DroppedMerges[hash], plan.Branch.Short()), Hash: strings.ToLower(hash.String())})
 	}
 	for _, hash := range sortedHashes(plan.EmptiedMerges) {
-		warnings = append(warnings, Warning{Code: "merge_emptied", Message: "every commit this merge brought in was dropped, so the merge itself is removed", Hash: strings.ToLower(hash.String())})
+		warnings = append(warnings, Warning{Code: "merge_emptied", Message: "after the rewrite one parent of this merge already contains the other, so there is nothing left to merge and the merge commit is removed", Hash: strings.ToLower(hash.String())})
 	}
 	tags := make([]string, 0, len(plan.TagsOnRewritten))
 	for tag := range plan.TagsOnRewritten {
@@ -1167,7 +1154,13 @@ func editChange(hash string, op PlanOperation) (gitops.ForgeChange, *Warning, *E
 		return change, nil, &toolErr
 	}
 	if op.AuthorName != nil && op.AuthorEmail != nil {
-		change.NewAuthor = &gitops.AuthorInfo{Name: *op.AuthorName, Email: *op.AuthorEmail}
+		// Surrounding whitespace is dropped, as git does for identities.
+		author := gitops.AuthorInfo{Name: strings.TrimSpace(*op.AuthorName), Email: strings.TrimSpace(*op.AuthorEmail)}
+		if err := author.Validate(); err != nil {
+			toolErr := Error{Code: "invalid_author_identity", Message: err.Error(), Hash: hash}
+			return change, nil, &toolErr
+		}
+		change.NewAuthor = &author
 	}
 	if op.AuthorDate != nil {
 		parsed, err := time.Parse(time.RFC3339, *op.AuthorDate)
@@ -1258,25 +1251,20 @@ func floatValueOr(value *float64) float64 {
 	return *value
 }
 
+// hashResolver resolves full hashes and unique prefixes against the commits
+// reachable from the plan's ref. Hashes are kept sorted so every prefix is a
+// contiguous run found by binary search.
 type hashResolver struct {
-	fullHashes map[string]bool
-	prefixes   map[string][]string
+	sorted []string
 }
 
 func newHashResolver(commits []gitops.CommitInfo) hashResolver {
-	resolver := hashResolver{fullHashes: make(map[string]bool), prefixes: make(map[string][]string)}
-	for _, commit := range commits {
-		full := strings.ToLower(commit.Hash.String())
-		resolver.fullHashes[full] = true
-		for i := minHashPrefixLength; i <= len(full); i++ {
-			prefix := full[:i]
-			resolver.prefixes[prefix] = append(resolver.prefixes[prefix], full)
-		}
+	sorted := make([]string, len(commits))
+	for i, commit := range commits {
+		sorted[i] = strings.ToLower(commit.Hash.String())
 	}
-	for prefix := range resolver.prefixes {
-		resolver.prefixes[prefix] = uniqueStrings(resolver.prefixes[prefix])
-	}
-	return resolver
+	sort.Strings(sorted)
+	return hashResolver{sorted: slices.Compact(sorted)}
 }
 
 func (r hashResolver) resolve(value string) (string, []Error) {
@@ -1287,17 +1275,16 @@ func (r hashResolver) resolve(value string) (string, []Error) {
 	if !isHashPrefix(value) {
 		return "", []Error{{Code: "invalid_hash", Message: fmt.Sprintf("hash must be %d to 40 hex characters", minHashPrefixLength), Hash: value}}
 	}
-	if isFullHash(value) {
-		if r.fullHashes[value] {
-			return value, nil
-		}
+	var matches []string
+	for i := sort.SearchStrings(r.sorted, value); i < len(r.sorted) && strings.HasPrefix(r.sorted[i], value); i++ {
+		matches = append(matches, r.sorted[i])
+	}
+	switch {
+	case len(matches) == 0 && isFullHash(value):
 		return "", []Error{{Code: "hash_not_reachable", Message: "hash is not reachable from selected ref", Hash: value}}
-	}
-	matches := r.prefixes[value]
-	if len(matches) == 0 {
+	case len(matches) == 0:
 		return "", []Error{{Code: "hash_not_found", Message: "hash prefix does not match a reachable commit", Hash: value}}
-	}
-	if len(matches) > 1 {
+	case len(matches) > 1:
 		return "", []Error{{Code: "ambiguous_hash", Message: "hash prefix matches multiple reachable commits", Hash: value, Matches: matches}}
 	}
 	return matches[0], nil
@@ -1522,7 +1509,10 @@ func backupEntries(backups []string) []BackupEntry {
 	entries := make([]BackupEntry, 0, len(backups))
 	for _, backup := range backups {
 		name := strings.TrimPrefix(backup, backupRefPrefix)
-		entry := BackupEntry{Name: name, Ref: backup}
+		entry := BackupEntry{Name: name, Ref: backup, Kind: "rewrite"}
+		if gitops.IsRestoreBackup(backup) {
+			entry.Kind = "restore"
+		}
 		stamp := name
 		if len(stamp) > len("20060102-150405") {
 			stamp = stamp[:len("20060102-150405")]
@@ -1611,25 +1601,6 @@ func isHex(value string) bool {
 	return true
 }
 
-func uniqueStrings(values []string) []string {
-	sort.Strings(values)
-	unique := values[:0]
-	var previous string
-	for i, value := range values {
-		if i > 0 && value == previous {
-			continue
-		}
-		unique = append(unique, value)
-		previous = value
-	}
-	return unique
-}
-
 func containsString(values []string, target string) bool {
-	for _, value := range values {
-		if value == target {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(values, target)
 }

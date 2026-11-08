@@ -39,7 +39,7 @@ func TestDropAndRestoreKeepWorktreeInSync(t *testing.T) {
 		t.Fatalf("drop.txt still in working tree: %v", err)
 	}
 
-	if _, err := rewriter.RestoreFromBackup(backup); err != nil {
+	if _, err := rewriter.RestoreFromBackup(backup, false); err != nil {
 		t.Fatalf("restore: %v", err)
 	}
 	if status := strings.TrimSpace(gitOutput(t, dir, "status", "--porcelain")); status != "" {

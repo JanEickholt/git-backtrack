@@ -149,3 +149,39 @@ func TestConfirmAppliesThePlannedRewrite(t *testing.T) {
 		t.Fatalf("log = %q, want c a", subjects)
 	}
 }
+
+// Restoring from the TUI shows every branch move first and only acts on a
+// second confirmation; the restore itself can be undone.
+func TestRestoreReviewsMovesBeforeApplying(t *testing.T) {
+	m, dir := repoModel(t,
+		[]string{"write", "a.txt", "a\n", "a"},
+		[]string{"write", "b.txt", "b\n", "b"},
+	)
+	m.setChange(gitops.ForgeChange{OriginalHash: commitBySubject(t, m, "a").Hash, Operation: gitops.ForgeEdit, NewMessage: "a2"})
+	updated, _ := m.handleListKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = updated.(Model)
+	updated, _ = m.handleConfirmKey(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	rewritten, _ := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
+
+	updated, _ = m.openBackupRestore()
+	m = updated.(Model)
+	updated, _ = m.handleBackupRestoreKey(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if m.restorePlan == nil || len(m.restorePlan.Moves) != 1 {
+		t.Fatalf("restore plan = %+v, want one move to review", m.restorePlan)
+	}
+	if view := m.renderBackupRestoreView(); !strings.Contains(view, "main:") || !strings.Contains(view, "can be undone") {
+		t.Fatalf("confirm view does not list the move:\n%s", view)
+	}
+	if now, _ := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output(); string(now) != string(rewritten) {
+		t.Fatal("reviewing the restore already moved HEAD")
+	}
+
+	updated, _ = m.handleBackupRestoreKey(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	out, _ := exec.Command("git", "-C", dir, "log", "--format=%s").Output()
+	if subjects := strings.Join(strings.Fields(string(out)), " "); subjects != "b a" || !strings.Contains(m.revertStatus, "undo with backup") {
+		t.Fatalf("after restore: log %q status %q, want b a and an undo hint", subjects, m.revertStatus)
+	}
+}

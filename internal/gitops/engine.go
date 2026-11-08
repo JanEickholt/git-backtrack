@@ -233,6 +233,11 @@ func (hr *HistoryRewriter) PlanBranch(branch plumbing.ReferenceName, changes []F
 	if head, err := hr.repo.repo.Head(); err == nil && head.Name().IsBranch() && !hr.repo.isBare() {
 		plan.headBranch = head.Name()
 	}
+	if operation, err := hr.operationInProgress(branch, plan.headBranch); err != nil {
+		return nil, err
+	} else if operation != "" {
+		return nil, PlanErrors{{Code: "operation_in_progress", Message: "a " + operation + " is in progress in this worktree; finish or abort it before rewriting " + branch.Short()}}
+	}
 	if plan.changes, plan.groups, err = normalizeChanges(changes); err != nil {
 		return nil, err
 	}
@@ -337,6 +342,12 @@ func normalizeChanges(changes []ForgeChange) (map[plumbing.Hash]ForgeChange, map
 		if _, dup := byHash[change.OriginalHash]; dup {
 			errs = append(errs, &PlanError{Code: "duplicate_operation", Hash: change.OriginalHash, Message: "commit has more than one change"})
 			continue
+		}
+		if change.NewAuthor != nil {
+			if err := change.NewAuthor.Validate(); err != nil {
+				errs = append(errs, &PlanError{Code: "invalid_author_identity", Hash: change.OriginalHash, Message: err.Error()})
+				continue
+			}
 		}
 		byHash[change.OriginalHash] = change
 	}
@@ -858,10 +869,16 @@ func newPlannedCommit(original, meta *object.Commit, change ForgeChange, hasChan
 	}
 	if hasChange {
 		if change.NewAuthor != nil {
+			// Like a mailmap entry: the committer is renamed too when the
+			// author committed the change themselves, and kept when someone
+			// else (a maintainer, a forge's web UI) committed it.
+			selfCommitted := meta.Committer.Name == meta.Author.Name && strings.EqualFold(meta.Committer.Email, meta.Author.Email)
 			node.author.Name = change.NewAuthor.Name
 			node.author.Email = change.NewAuthor.Email
-			node.committer.Name = change.NewAuthor.Name
-			node.committer.Email = change.NewAuthor.Email
+			if selfCommitted {
+				node.committer.Name = change.NewAuthor.Name
+				node.committer.Email = change.NewAuthor.Email
+			}
 		}
 		if change.NewDate != nil {
 			node.author.When = *change.NewDate

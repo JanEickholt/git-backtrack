@@ -100,8 +100,13 @@ type Model struct {
 	pushIndex    int
 	pushStatus   string
 	revertStatus string
-	backups      []string
-	backupIndex  int
+	// editErr explains why the edit screen refused to save.
+	editErr     string
+	backups     []string
+	backupIndex int
+	// restorePlan is the restore waiting for confirmation, nil while the
+	// backup is still being chosen.
+	restorePlan *gitops.RestorePlan
 
 	currentBranch string
 	branchList    list.Model
@@ -354,6 +359,7 @@ func (m Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if idx >= 0 && idx < len(m.commits) {
 			m.editingCommit = &m.commits[idx]
 			m.initEditFields()
+			m.editErr = ""
 			m.state = ViewEdit
 		}
 		return m, nil
@@ -730,8 +736,13 @@ func (m Model) handleEditKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
+		change, err := m.buildForgeChange()
+		if err != nil {
+			m.editErr = err.Error()
+			return m, nil
+		}
+		m.editErr = ""
 		before := cloneForgeChanges(m.editQueue)
-		change := m.buildForgeChange()
 		hashStr := change.OriginalHash.String()
 		// The edit replaces whatever was queued for this commit; a fold must
 		// not keep a member that no longer folds.
@@ -1560,23 +1571,28 @@ func (m Model) applyBatchChanges() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) buildForgeChange() gitops.ForgeChange {
+// buildForgeChange turns the edit screen into a change, refusing input that
+// would otherwise be dropped or written as a broken commit.
+func (m Model) buildForgeChange() (gitops.ForgeChange, error) {
 	change := gitops.ForgeChange{
 		OriginalHash: m.editingCommit.Hash,
 	}
 
-	if m.editFields[FieldName].Value() != m.editingCommit.AuthorName ||
-		m.editFields[Email].Value() != m.editingCommit.AuthorEmail {
-		change.NewAuthor = &gitops.AuthorInfo{
-			Name:  m.editFields[FieldName].Value(),
-			Email: m.editFields[Email].Value(),
+	name := strings.TrimSpace(m.editFields[FieldName].Value())
+	email := strings.TrimSpace(m.editFields[Email].Value())
+	if name != m.editingCommit.AuthorName || email != m.editingCommit.AuthorEmail {
+		author := gitops.AuthorInfo{Name: name, Email: email}
+		if err := author.Validate(); err != nil {
+			return change, err
 		}
+		change.NewAuthor = &author
 	}
 
-	dateStr := m.editFields[Date].Value()
-	timeStr := m.editFields[Time].Value()
-	newDateTime, err := parseDateTime(dateStr, timeStr, time.Local)
-	if err == nil && !newDateTime.Equal(m.editingCommit.AuthorDate) {
+	newDateTime, err := parseDateTime(m.editFields[Date].Value(), m.editFields[Time].Value(), time.Local)
+	if err != nil {
+		return change, fmt.Errorf("invalid date or time: %w", err)
+	}
+	if !newDateTime.Equal(m.editingCommit.AuthorDate) {
 		change.NewDate = &newDateTime
 	}
 
@@ -1584,7 +1600,7 @@ func (m Model) buildForgeChange() gitops.ForgeChange {
 		change.NewMessage = m.messageField.Value()
 	}
 
-	return change
+	return change, nil
 }
 
 func (m Model) handleConfirmKey(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -1670,11 +1686,15 @@ func (m Model) openBackupRestore() (tea.Model, tea.Cmd) {
 	}
 	m.backups = backups
 	m.backupIndex = len(backups) - 1
+	m.restorePlan = nil
 	m.state = ViewBackupRestore
 	return m, nil
 }
 
 func (m Model) handleBackupRestoreKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.restorePlan != nil {
+		return m.handleRestoreConfirmKey(msg)
+	}
 	switch {
 	case key.Matches(msg, m.keys.Cancel), key.Matches(msg, m.keys.Quit):
 		m.state = ViewList
@@ -1690,18 +1710,40 @@ func (m Model) handleBackupRestoreKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.state = ViewList
 			return m, nil
 		}
-		backup := m.backups[m.backupIndex]
-		rewriter := gitops.NewHistoryRewriter(m.repo)
-		if _, err := rewriter.RestoreFromBackup(backup); err != nil {
+		plan, err := gitops.NewHistoryRewriter(m.repo).PlanRestore(m.backups[m.backupIndex], false)
+		if err != nil {
 			m.revertStatus = fmt.Sprintf("Restore failed: %v", err)
-		} else {
-			m.revertStatus = "Restored " + backup
-			cmd := m.refresh()
 			m.state = ViewList
-			return m, cmd
+			return m, nil
 		}
-		m.state = ViewList
+		m.restorePlan = plan
 		return m, nil
+	}
+	return m, nil
+}
+
+// handleRestoreConfirmKey applies the restore shown on the confirm screen, or
+// goes back to the backup list.
+func (m Model) handleRestoreConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch {
+	case key.Matches(msg, m.keys.Cancel), key.Matches(msg, m.keys.Quit):
+		m.restorePlan = nil
+		return m, nil
+	case key.Matches(msg, m.keys.Confirm):
+		plan := m.restorePlan
+		m.restorePlan = nil
+		m.state = ViewList
+		if len(plan.Moves) == 0 {
+			m.revertStatus = "Nothing to restore from " + plan.Backup
+			return m, nil
+		}
+		result, err := gitops.NewHistoryRewriter(m.repo).Restore(plan)
+		if err != nil {
+			m.revertStatus = fmt.Sprintf("Restore failed: %v", err)
+			return m, nil
+		}
+		m.revertStatus = fmt.Sprintf("Restored %s (undo with backup %s)", plan.Backup, strings.TrimPrefix(result.UndoBackup, "refs/backtrack-backup/"))
+		return m, m.refresh()
 	}
 	return m, nil
 }
@@ -2280,6 +2322,10 @@ func (m Model) renderEditView() string {
 	b.WriteString("\n")
 	b.WriteString(displayCommitMessage(m.editingCommit.Message))
 	b.WriteString("\n\n")
+	if m.editErr != "" {
+		b.WriteString(errorStyle.Render("Cannot save: " + m.editErr))
+		b.WriteString("\n\n")
+	}
 
 	actions := []footerAction{{key: "tab", label: "next"}}
 	if _, ok := editCompletionKind(m.focusField); ok {
@@ -2502,6 +2548,9 @@ func (m Model) renderResultView() string {
 }
 
 func (m Model) renderBackupRestoreView() string {
+	if m.restorePlan != nil {
+		return m.renderRestoreConfirmView()
+	}
 	var b strings.Builder
 	b.WriteString(titleStyle.Render("Restore Backup"))
 	b.WriteString("\n\n")
@@ -2516,14 +2565,52 @@ func (m Model) renderBackupRestoreView() string {
 			}
 			b.WriteString(prefix)
 			b.WriteString(backup)
+			if gitops.IsRestoreBackup(backup) {
+				b.WriteString(statusStyle.Render("  (taken by a restore)"))
+			}
 			b.WriteString("\n")
 		}
 		b.WriteString("\n")
 	}
 	b.WriteString(renderFooter([]footerAction{
 		{key: "↑/↓", label: "backup"},
-		{key: "enter", label: "restore"},
+		{key: "enter", label: "review"},
 		{key: "esc/q", label: "cancel"},
+	}, m.width))
+	return b.String()
+}
+
+// renderRestoreConfirmView lists every branch the chosen restore moves or
+// leaves alone before anything changes.
+func (m Model) renderRestoreConfirmView() string {
+	plan := m.restorePlan
+	var b strings.Builder
+	b.WriteString(titleStyle.Render("Restore " + strings.TrimPrefix(plan.Backup, "refs/backtrack-backup/")))
+	b.WriteString("\n\n")
+	if len(plan.Moves) == 0 {
+		b.WriteString(statusStyle.Render("No branch would move."))
+		b.WriteString("\n")
+	}
+	for _, move := range plan.Moves {
+		from := "(deleted)"
+		if !move.From.IsZero() {
+			from = move.From.String()[:7]
+		}
+		fmt.Fprintf(&b, "  %s: %s -> %s\n", move.Ref.Short(), from, move.To.String()[:7])
+	}
+	for _, skipped := range plan.Skipped {
+		b.WriteString(statusStyle.Render(fmt.Sprintf("  %s kept: %s", strings.TrimPrefix(skipped.Ref, "refs/heads/"), skipped.Reason)))
+		b.WriteString("\n")
+	}
+	if len(plan.Moves) > 0 {
+		b.WriteString("\n")
+		b.WriteString(statusStyle.Render("The moved branches are saved as a new backup first, so this restore can be undone."))
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
+	b.WriteString(renderFooter([]footerAction{
+		{key: "enter", label: "restore"},
+		{key: "esc", label: "back"},
 	}, m.width))
 	return b.String()
 }
