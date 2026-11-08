@@ -758,7 +758,7 @@ func toolHelp() HelpResponse {
 			"No-op plans return ok without creating a backup.",
 			"Rewritten commits are re-signed: per-email key first, else user.signingkey when commit.gpgsign is on (only for user.email or the key's own UIDs). A required signature that cannot be produced aborts apply with signing_failed before any ref moves.",
 			"After apply, verify signatures with: git log --format='%h %G? %s' <old_base>..HEAD (expect G).",
-			"Date-ordering warnings compare resolved post-plan dates; commits dropped or folded by the same plan are compared using their pre-rewrite dates.",
+			"Date-ordering warnings compare post-plan dates along post-plan parent edges: dropped commits give way to their first parent and a fold carries its anchor's date at its oldest member's position.",
 			"Rewrites that change an author date without committer_date set the committer date 60-150s after the author date (deterministic per commit), so author and committer dates never come out identical.",
 		},
 		RecommendedSequence: []string{
