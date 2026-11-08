@@ -335,15 +335,6 @@ func (m *Model) refresh() tea.Cmd {
 	return tea.Batch(loadAuthorHistoryCmd(m.repo, m.currentBranch, commits), loadLineStatsBatchCmd(m.repo, m.currentBranch, m.commits, m.firstUnloadedLineDiffIndex()))
 }
 
-func (m Model) lineDiffsLoaded() bool {
-	for _, commit := range m.commits {
-		if !commit.StatsLoaded {
-			return false
-		}
-	}
-	return true
-}
-
 func (m Model) firstUnloadedLineDiffIndex() int {
 	if !m.options.showsLineDiffs() {
 		return -1

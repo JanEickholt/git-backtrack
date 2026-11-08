@@ -7,7 +7,6 @@ var (
 	statusStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 	selectedStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("14")).Bold(true)
 	editStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
-	selectedBgStyle  = lipgloss.NewStyle().Background(lipgloss.Color("20"))
 	errorStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Bold(true)
 	successStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Bold(true)
 	labelStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("12")).Bold(true)

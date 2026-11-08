@@ -10,16 +10,19 @@ import (
 )
 
 func (m Model) authorColumnWidth(folds foldDisplayIndex) int {
-	width := gitops.AuthorColumnWidthWithEmail(m.commits, m.options.ShowEmail)
+	width := 0
+	for _, commit := range m.commits {
+		width = max(width, len(authorIdentity(commit.AuthorName, commit.AuthorEmail, m.options.ShowEmail)))
+	}
 	for _, commit := range m.commits {
 		if change := m.editMap[commit.Hash.String()]; change != nil {
-			name := gitops.FormatCommitAuthorIdentity(commit.AuthorName, commit.AuthorEmail, m.options.ShowEmail)
+			name := authorIdentity(commit.AuthorName, commit.AuthorEmail, m.options.ShowEmail)
 			if change.Operation == gitops.ForgeDrop {
 				name = "[drop] " + name
 			} else if change.Operation == gitops.ForgeCombine {
 				name = folds.ByHash[commit.Hash.String()].Label + name
 			} else if change.NewAuthor != nil {
-				name = gitops.FormatCommitAuthorIdentity(change.NewAuthor.Name, change.NewAuthor.Email, m.options.ShowEmail || change.NewAuthor.Email != "")
+				name = authorIdentity(change.NewAuthor.Name, change.NewAuthor.Email, m.options.ShowEmail || change.NewAuthor.Email != "")
 			}
 			if len(name) > width {
 				width = len(name)
@@ -90,6 +93,43 @@ func foldTag(fold foldDisplay) (string, lipgloss.Color) {
 	return label, lipgloss.Color(color)
 }
 
+// renderCommitRow draws a commit in the aligned layout, with its queued
+// change if it has one.
+func renderCommitRow(commit gitops.CommitInfo, change *gitops.ForgeChange, fold foldDisplay, row rowLayout) string {
+	if change == nil {
+		return renderCommitLine(commit, row)
+	}
+	return renderChangedCommit(commit, change, fold, row)
+}
+
+// renderCommitLine draws a commit without a queued change in the aligned
+// layout: short hash, author, date, line stats and subject.
+func renderCommitLine(commit gitops.CommitInfo, row rowLayout) string {
+	hashStyle := row.emphasize(lipgloss.NewStyle().Foreground(lipgloss.Color("14")).Bold(true), commit.IsUnpushed)
+	authorStyle := row.emphasize(lipgloss.NewStyle().Foreground(lipgloss.Color("12")), commit.IsUnpushed)
+	dateStyle := row.emphasize(lipgloss.NewStyle().Foreground(lipgloss.Color("8")), commit.IsUnpushed)
+	addStyle := row.emphasize(lipgloss.NewStyle().Foreground(lipgloss.Color("10")), commit.IsUnpushed)
+	delStyle := row.emphasize(lipgloss.NewStyle().Foreground(lipgloss.Color("9")), commit.IsUnpushed)
+	msgStyle := row.emphasize(lipgloss.NewStyle().Foreground(lipgloss.Color("15")), commit.IsUnpushed)
+
+	date := formatCommitTime(commit.AuthorDate, row.showTimezone)
+	staticWidth := len(commit.ShortHash) + 2 + row.authorWidth + 2 + len(date) + 2
+	if row.showLineDiffs {
+		staticWidth += row.statWidth + 1 + row.statWidth + 2
+	}
+	msg := truncateForWidth(strings.SplitN(commit.Message, "\n", 2)[0], row.width-staticWidth-row.suffixWidth)
+
+	sep := row.separator().Render("  ")
+	author := formatAuthorColumn(authorIdentity(commit.AuthorName, commit.AuthorEmail, row.showEmail), row.authorWidth)
+	line := hashStyle.Render(commit.ShortHash) + sep + authorStyle.Render(author) + sep + dateStyle.Render(date) + sep
+	if row.showLineDiffs {
+		line += addStyle.Render(formatStat("+", commit.Additions, commit.HasStats(), row.statWidth)) + row.separator().Render(" ") +
+			delStyle.Render(formatStat("-", commit.Deletions, commit.HasStats(), row.statWidth)) + sep
+	}
+	line += msgStyle.Render(msg)
+	return row.finish(line, staticWidth+len(msg)+row.suffixWidth)
+}
+
 // renderChangedCommit draws a commit with a queued change in the aligned
 // layout: dropped, folded or edited.
 func renderChangedCommit(original gitops.CommitInfo, change *gitops.ForgeChange, fold foldDisplay, row rowLayout) string {
@@ -104,14 +144,14 @@ func renderChangedCommit(original gitops.CommitInfo, change *gitops.ForgeChange,
 	}
 }
 
-func renderCommitSuffix(change *gitops.ForgeChange, hasTimeWarning bool, highlight bool, bg lipgloss.Color) (string, int) {
+func renderCommitSuffix(change *gitops.ForgeChange, hasTimeWarning bool, highlight bool) (string, int) {
 	parts := make([]string, 0, 3)
 	width := 0
 	if hasTimeWarning {
 		text := " ⚠️time"
 		style := errorStyle
 		if highlight {
-			style = style.Background(bg)
+			style = style.Background(selectionBackground)
 		}
 		parts = append(parts, style.Render(text))
 		width += lipgloss.Width(text)
@@ -120,7 +160,7 @@ func renderCommitSuffix(change *gitops.ForgeChange, hasTimeWarning bool, highlig
 		text := " [time]"
 		style := editStyle
 		if highlight {
-			style = style.Background(bg)
+			style = style.Background(selectionBackground)
 		}
 		parts = append(parts, style.Render(text))
 		width += lipgloss.Width(text)
@@ -129,7 +169,7 @@ func renderCommitSuffix(change *gitops.ForgeChange, hasTimeWarning bool, highlig
 		text := " [msg]"
 		style := editStyle
 		if highlight {
-			style = style.Background(bg)
+			style = style.Background(selectionBackground)
 		}
 		parts = append(parts, style.Render(text))
 		width += lipgloss.Width(text)
@@ -138,7 +178,7 @@ func renderCommitSuffix(change *gitops.ForgeChange, hasTimeWarning bool, highlig
 }
 
 func renderCleanCommit(original gitops.CommitInfo, change *gitops.ForgeChange, fold foldDisplay, row rowLayout) string {
-	name := gitops.FormatCommitAuthorIdentity(original.AuthorName, original.AuthorEmail, row.showEmail)
+	name := authorIdentity(original.AuthorName, original.AuthorEmail, row.showEmail)
 	date := formatCommitTime(original.AuthorDate, row.showTimezone)
 	fullMsg := original.Message
 	msg := strings.Split(original.Message, "\n")[0]
@@ -158,7 +198,7 @@ func renderCleanCommit(original gitops.CommitInfo, change *gitops.ForgeChange, f
 			nameColor = color
 		default:
 			if change.NewAuthor != nil {
-				name = gitops.FormatCommitAuthorIdentity(change.NewAuthor.Name, change.NewAuthor.Email, row.showEmail || change.NewAuthor.Email != "")
+				name = authorIdentity(change.NewAuthor.Name, change.NewAuthor.Email, row.showEmail || change.NewAuthor.Email != "")
 			}
 			if change.NewDate != nil {
 				date = formatCommitTime(*change.NewDate, row.showTimezone)
@@ -180,8 +220,8 @@ func renderCleanCommit(original gitops.CommitInfo, change *gitops.ForgeChange, f
 	delStyle := row.emphasize(lipgloss.NewStyle().Foreground(lipgloss.Color("9")), original.IsUnpushed)
 	msgStyle := row.emphasize(lipgloss.NewStyle().Foreground(lipgloss.Color("15")), original.IsUnpushed)
 
-	addStr := gitops.FormatCommitStatInfo("+", original.Additions, original.HasStats(), 0)
-	delStr := gitops.FormatCommitStatInfo("-", original.Deletions, original.HasStats(), 0)
+	addStr := formatStat("+", original.Additions, original.HasStats(), 0)
+	delStr := formatStat("-", original.Deletions, original.HasStats(), 0)
 	staticWidth := len(original.ShortHash) + 1 + len(name) + 1 + len(date) + 1
 	if row.showLineDiffs {
 		statsWidth := len(addStr) + 1 + len(delStr)
@@ -207,7 +247,7 @@ func renderTaggedCommit(original gitops.CommitInfo, tag string, color lipgloss.C
 	fullMsg := original.Message
 	msg := strings.Split(original.Message, "\n")[0]
 	date := formatCommitTime(original.AuthorDate, row.showTimezone)
-	name := gitops.FormatCommitAuthor(tag+gitops.FormatCommitAuthorIdentity(original.AuthorName, original.AuthorEmail, row.showEmail), row.authorWidth)
+	name := formatAuthorColumn(tag+authorIdentity(original.AuthorName, original.AuthorEmail, row.showEmail), row.authorWidth)
 
 	prefix := multilineMessagePrefix(fullMsg)
 	prefixWidth := len(prefix)
@@ -218,8 +258,8 @@ func renderTaggedCommit(original gitops.CommitInfo, tag string, color lipgloss.C
 	delStyle := row.emphasize(lipgloss.NewStyle().Foreground(lipgloss.Color("9")), original.IsUnpushed)
 	textStyle := row.emphasize(lipgloss.NewStyle().Foreground(lipgloss.Color("8")), original.IsUnpushed)
 
-	addStr := gitops.FormatCommitStatInfo("+", original.Additions, original.HasStats(), row.statWidth)
-	delStr := gitops.FormatCommitStatInfo("-", original.Deletions, original.HasStats(), row.statWidth)
+	addStr := formatStat("+", original.Additions, original.HasStats(), row.statWidth)
+	delStr := formatStat("-", original.Deletions, original.HasStats(), row.statWidth)
 	staticWidth := len(original.ShortHash) + 2 + row.authorWidth + 2 + len(date) + 2
 	if row.showLineDiffs {
 		staticWidth += row.statWidth + 1 + row.statWidth + 2
@@ -240,13 +280,13 @@ func renderTaggedCommit(original gitops.CommitInfo, tag string, color lipgloss.C
 }
 
 func renderModifiedCommit(original gitops.CommitInfo, change *gitops.ForgeChange, row rowLayout) string {
-	name := gitops.FormatCommitAuthorIdentity(original.AuthorName, original.AuthorEmail, row.showEmail)
+	name := authorIdentity(original.AuthorName, original.AuthorEmail, row.showEmail)
 	date := formatCommitTime(original.AuthorDate, row.showTimezone)
 	fullMsg := original.Message
 	msg := strings.Split(original.Message, "\n")[0]
 
 	if change.NewAuthor != nil {
-		name = gitops.FormatCommitAuthorIdentity(change.NewAuthor.Name, change.NewAuthor.Email, row.showEmail || change.NewAuthor.Email != "")
+		name = authorIdentity(change.NewAuthor.Name, change.NewAuthor.Email, row.showEmail || change.NewAuthor.Email != "")
 	}
 	if change.NewDate != nil {
 		date = formatCommitTime(*change.NewDate, row.showTimezone)
@@ -267,10 +307,10 @@ func renderModifiedCommit(original gitops.CommitInfo, change *gitops.ForgeChange
 	msgStyle := row.emphasize(lipgloss.NewStyle().Foreground(lipgloss.Color("15")), original.IsUnpushed)
 
 	hashPart := hashStyle.Render(original.ShortHash)
-	namePart := nameStyle.Render(gitops.FormatCommitAuthor(name, row.authorWidth))
+	namePart := nameStyle.Render(formatAuthorColumn(name, row.authorWidth))
 	datePart := dateStyle.Render(date)
-	addPart := addStyle.Render(gitops.FormatCommitStatInfo("+", original.Additions, original.HasStats(), row.statWidth))
-	delPart := delStyle.Render(gitops.FormatCommitStatInfo("-", original.Deletions, original.HasStats(), row.statWidth))
+	addPart := addStyle.Render(formatStat("+", original.Additions, original.HasStats(), row.statWidth))
+	delPart := delStyle.Render(formatStat("-", original.Deletions, original.HasStats(), row.statWidth))
 
 	staticWidth := len(original.ShortHash) + 2 + row.authorWidth + 2 + len(date) + 2
 	if row.showLineDiffs {
@@ -289,6 +329,60 @@ func renderModifiedCommit(original gitops.CommitInfo, change *gitops.ForgeChange
 	}
 	line += msgStyle.Render(msg)
 	return row.finish(line, staticWidth+prefixWidth+len(msg)+row.suffixWidth)
+}
+
+// authorIdentity is the author as the overview shows it: the name, with the
+// email when showEmail is set.
+func authorIdentity(name string, email string, showEmail bool) string {
+	if showEmail && email != "" {
+		return name + " <" + email + ">"
+	}
+	return name
+}
+
+// formatAuthorColumn fits an author into its column of width characters.
+func formatAuthorColumn(author string, width int) string {
+	author = truncateForWidth(author, width)
+	return author + strings.Repeat(" ", width-len(author))
+}
+
+// formatStat right-aligns a +N/-N line count in width characters; counts
+// still loading show as "+?".
+func formatStat(sign string, value int, loaded bool, width int) string {
+	text := sign + "?"
+	if loaded {
+		text = fmt.Sprintf("%s%d", sign, value)
+	}
+	return fmt.Sprintf("%*s", width, text)
+}
+
+// statColumnWidth is the width of the widest line count among commits.
+func statColumnWidth(commits []gitops.CommitInfo) int {
+	width := 0
+	for _, commit := range commits {
+		width = max(width, len(formatStat("+", commit.Additions, commit.HasStats(), 0)), len(formatStat("-", commit.Deletions, commit.HasStats(), 0)))
+	}
+	return width
+}
+
+// rowStart draws the cursor and the selection marker in front of a row.
+func rowStart(highlight, selected bool) string {
+	marker := "    "
+	if selected {
+		marker = "[x] "
+	}
+	if !highlight {
+		if selected {
+			marker = editStyle.Render(marker)
+		}
+		return "  " + marker
+	}
+	background := lipgloss.NewStyle().Background(selectionBackground)
+	markerStyle := background
+	if selected {
+		markerStyle = editStyle.Background(selectionBackground)
+	}
+	return background.Render("> ") + markerStyle.Render(marker)
 }
 
 func truncateForWidth(value string, width int) string {

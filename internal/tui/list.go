@@ -320,197 +320,75 @@ func (m Model) renderListView() string {
 		maxRows = 20
 	}
 	if m.options.CleanView {
-		m.renderCleanRows(&b, maxRows, selectedCount)
+		m.renderFlatRows(&b, maxRows, selectedCount, renderCleanCommit)
 		return b.String()
 	}
 	if m.options.PlainView {
-		m.renderPlainRows(&b, maxRows, selectedCount)
+		m.renderFlatRows(&b, maxRows, selectedCount, renderCommitRow)
 		return b.String()
 	}
 
-	bg := lipgloss.Color("237")
-	bgStyle := lipgloss.NewStyle().Background(bg)
-	style := gitops.DefaultGraphStyle()
+	style := defaultGraphStyle()
 	folds := m.foldDisplayIndex()
-	authorWidth := m.authorColumnWidth(folds)
-	statWidth := gitops.StatColumnWidth(m.commits)
-
-	visualLinesRendered := 0
-	rowIndex := m.scrollOffset
-	for rowIndex < len(m.graph.Rows) && visualLinesRendered < maxRows {
+	authorWidth, statWidth := m.authorColumnWidth(folds), statColumnWidth(m.commits)
+	lineWidth := m.rowWidth()
+	rendered := 0
+	for rowIndex := m.scrollOffset; rowIndex < len(m.graph.Rows) && rendered < maxRows; rowIndex++ {
+		rendered++
 		row := m.graph.Rows[rowIndex]
-		lineWidth := m.width - 6
-
+		prefix := truncateForWidth(row.Prefix, lineWidth)
 		if !row.IsCommit || row.CommitIndex < 0 || row.CommitIndex >= len(m.commits) {
-			line := gitops.RenderGraphLineWithColumnWidths(m.graph, m.commits, rowIndex, lineWidth, style, false, "", 0, authorWidth, statWidth)
-			b.WriteString("      ")
-			b.WriteString(line)
-			b.WriteString("\n")
-			visualLinesRendered++
-			rowIndex++
+			b.WriteString("      " + renderGraphPrefix(prefix, style, false) + "\n")
 			continue
 		}
-
-		commitIndex := row.CommitIndex
-		commit := m.commits[commitIndex]
-		highlight := commitIndex == m.list.Index()
-		hasWarning := hasTimeAnomaly(commit, m.commits, m.editMap)
-		change := m.editMap[commit.Hash.String()]
-		suffix, suffixWidth := renderCommitSuffix(change, hasWarning, highlight, bg)
-		showLineDiffs := m.options.showsLineDiffs()
-
-		line := gitops.RenderGraphLineWithColumnWidthsAndOptions(m.graph, m.commits, rowIndex, lineWidth, style, highlight, suffix, suffixWidth, authorWidth, statWidth, m.options.ShowTimezone, m.options.ShowEmail, showLineDiffs)
-		if change != nil {
-			prefixText := truncateForWidth(row.Prefix, lineWidth)
-			prefix := gitops.RenderGraphPrefix(prefixText, style, highlight)
-			commitWidth := lineWidth - len(prefixText)
-			if commitWidth < 0 {
-				commitWidth = 0
-			}
-			layout := rowLayout{width: commitWidth, highlight: highlight, suffix: suffix, suffixWidth: suffixWidth, authorWidth: authorWidth, statWidth: statWidth, showTimezone: m.options.ShowTimezone, showEmail: m.options.ShowEmail, showLineDiffs: showLineDiffs}
-			line = prefix + renderChangedCommit(commit, change, folds.ByHash[commit.Hash.String()], layout)
-		}
-
-		selected := m.selectedCommits[commit.Hash.String()]
-		var selMarker string
-		if selected {
-			if highlight {
-				selMarker = editStyle.Background(bg).Render("[x] ")
-			} else {
-				selMarker = editStyle.Render("[x] ")
-			}
-		} else {
-			if highlight {
-				selMarker = bgStyle.Render("    ")
-			} else {
-				selMarker = "    "
-			}
-		}
-
-		var fullLine string
-		if highlight {
-			fullLine = bgStyle.Render("> ") + selMarker + line
-		} else {
-			fullLine = "  " + selMarker + line
-		}
-
-		b.WriteString(fullLine)
+		commit := m.commits[row.CommitIndex]
+		hash := commit.Hash.String()
+		highlight := row.CommitIndex == m.list.Index()
+		layout := m.commitRowLayout(commit, highlight, max(lineWidth-len(prefix), 0))
+		layout.authorWidth, layout.statWidth = authorWidth, statWidth
+		b.WriteString(rowStart(highlight, m.selectedCommits[hash]))
+		b.WriteString(renderGraphPrefix(prefix, style, highlight))
+		b.WriteString(renderCommitRow(commit, m.editMap[hash], folds.ByHash[hash], layout))
 		b.WriteString("\n")
-		visualLinesRendered++
-		rowIndex++
 	}
 
 	b.WriteString(m.renderListFooter(selectedCount))
 	return b.String()
 }
 
-func (m Model) renderCleanRows(b *strings.Builder, maxRows int, selectedCount int) {
-	bg := lipgloss.Color("237")
-	bgStyle := lipgloss.NewStyle().Background(bg)
+// renderFlatRows draws the overview without a graph, one row per commit,
+// each drawn by render.
+func (m Model) renderFlatRows(b *strings.Builder, maxRows int, selectedCount int, render func(gitops.CommitInfo, *gitops.ForgeChange, foldDisplay, rowLayout) string) {
 	folds := m.foldDisplayIndex()
-
-	start := scrollOffsetForSelectedIndex(len(m.commits), m.list.Index(), m.scrollOffset, maxRows)
-	if start < 0 {
-		start = 0
-	}
-	lineWidth := m.width - 6
-	if lineWidth <= 0 {
-		lineWidth = 80
-	}
-
-	visualLinesRendered := 0
-	for commitIndex := start; commitIndex < len(m.commits) && visualLinesRendered < maxRows; commitIndex++ {
+	authorWidth, statWidth := m.authorColumnWidth(folds), statColumnWidth(m.commits)
+	start := max(scrollOffsetForSelectedIndex(len(m.commits), m.list.Index(), m.scrollOffset, maxRows), 0)
+	for commitIndex := start; commitIndex < len(m.commits) && commitIndex-start < maxRows; commitIndex++ {
 		commit := m.commits[commitIndex]
+		hash := commit.Hash.String()
 		highlight := commitIndex == m.list.Index()
-		hasWarning := hasTimeAnomaly(commit, m.commits, m.editMap)
-		change := m.editMap[commit.Hash.String()]
-		suffix, suffixWidth := renderCommitSuffix(change, hasWarning, highlight, bg)
-		layout := rowLayout{width: lineWidth, highlight: highlight, suffix: suffix, suffixWidth: suffixWidth, showTimezone: m.options.ShowTimezone, showEmail: m.options.ShowEmail, showLineDiffs: m.options.showsLineDiffs()}
-		line := renderCleanCommit(commit, change, folds.ByHash[commit.Hash.String()], layout)
-		selected := m.selectedCommits[commit.Hash.String()]
-		var selMarker string
-		if selected {
-			if highlight {
-				selMarker = editStyle.Background(bg).Render("[x] ")
-			} else {
-				selMarker = editStyle.Render("[x] ")
-			}
-		} else if highlight {
-			selMarker = bgStyle.Render("    ")
-		} else {
-			selMarker = "    "
-		}
-
-		if highlight {
-			b.WriteString(bgStyle.Render("> "))
-		} else {
-			b.WriteString("  ")
-		}
-		b.WriteString(selMarker)
-		b.WriteString(line)
+		layout := m.commitRowLayout(commit, highlight, m.rowWidth())
+		layout.authorWidth, layout.statWidth = authorWidth, statWidth
+		b.WriteString(rowStart(highlight, m.selectedCommits[hash]))
+		b.WriteString(render(commit, m.editMap[hash], folds.ByHash[hash], layout))
 		b.WriteString("\n")
-		visualLinesRendered++
 	}
-
 	b.WriteString(m.renderListFooter(selectedCount))
 }
 
-func (m Model) renderPlainRows(b *strings.Builder, maxRows int, selectedCount int) {
-	bg := lipgloss.Color("237")
-	bgStyle := lipgloss.NewStyle().Background(bg)
-	folds := m.foldDisplayIndex()
-	authorWidth := m.authorColumnWidth(folds)
-	statWidth := gitops.StatColumnWidth(m.commits)
-
-	start := scrollOffsetForSelectedIndex(len(m.commits), m.list.Index(), m.scrollOffset, maxRows)
-	if start < 0 {
-		start = 0
+// rowWidth is what a row has left after the cursor and the selection
+// marker, assuming 80 columns until the terminal reports its size.
+func (m Model) rowWidth() int {
+	if m.width-6 <= 0 {
+		return 80
 	}
-	lineWidth := m.width - 6
-	if lineWidth <= 0 {
-		lineWidth = 80
-	}
+	return m.width - 6
+}
 
-	visualLinesRendered := 0
-	for commitIndex := start; commitIndex < len(m.commits) && visualLinesRendered < maxRows; commitIndex++ {
-		commit := m.commits[commitIndex]
-		highlight := commitIndex == m.list.Index()
-		hasWarning := hasTimeAnomaly(commit, m.commits, m.editMap)
-		change := m.editMap[commit.Hash.String()]
-		suffix, suffixWidth := renderCommitSuffix(change, hasWarning, highlight, bg)
-		showLineDiffs := m.options.showsLineDiffs()
-		line := gitops.RenderCommitLineWithColumnWidthsAndOptions(commit, lineWidth, highlight, suffix, suffixWidth, authorWidth, statWidth, m.options.ShowTimezone, m.options.ShowEmail, showLineDiffs)
-		if change != nil {
-			layout := rowLayout{width: lineWidth, highlight: highlight, suffix: suffix, suffixWidth: suffixWidth, authorWidth: authorWidth, statWidth: statWidth, showTimezone: m.options.ShowTimezone, showEmail: m.options.ShowEmail, showLineDiffs: showLineDiffs}
-			line = renderChangedCommit(commit, change, folds.ByHash[commit.Hash.String()], layout)
-		}
-
-		selected := m.selectedCommits[commit.Hash.String()]
-		var selMarker string
-		if selected {
-			if highlight {
-				selMarker = editStyle.Background(bg).Render("[x] ")
-			} else {
-				selMarker = editStyle.Render("[x] ")
-			}
-		} else if highlight {
-			selMarker = bgStyle.Render("    ")
-		} else {
-			selMarker = "    "
-		}
-
-		if highlight {
-			b.WriteString(bgStyle.Render("> "))
-		} else {
-			b.WriteString("  ")
-		}
-		b.WriteString(selMarker)
-		b.WriteString(line)
-		b.WriteString("\n")
-		visualLinesRendered++
-	}
-
-	b.WriteString(m.renderListFooter(selectedCount))
+// commitRowLayout lays out a commit row width characters wide, with the
+// markers of the commit's queued change and time warning.
+func (m Model) commitRowLayout(commit gitops.CommitInfo, highlight bool, width int) rowLayout {
+	suffix, suffixWidth := renderCommitSuffix(m.editMap[commit.Hash.String()], hasTimeAnomaly(commit, m.commits, m.editMap), highlight)
+	return rowLayout{width: width, highlight: highlight, suffix: suffix, suffixWidth: suffixWidth, showTimezone: m.options.ShowTimezone, showEmail: m.options.ShowEmail, showLineDiffs: m.options.showsLineDiffs()}
 }
 
 type footerAction struct {
@@ -611,8 +489,8 @@ func (d commitDelegate) Render(w io.Writer, m list.Model, index int, item list.I
 		i.commit.ShortHash,
 		i.commit.AuthorName,
 		formatCommitTime(i.commit.AuthorDate, false),
-		gitops.FormatCommitStatInfo("+", i.commit.Additions, i.commit.HasStats(), 0),
-		gitops.FormatCommitStatInfo("-", i.commit.Deletions, i.commit.HasStats(), 0),
+		formatStat("+", i.commit.Additions, i.commit.HasStats(), 0),
+		formatStat("-", i.commit.Deletions, i.commit.HasStats(), 0),
 		strings.Split(i.commit.Message, "\n")[0],
 	)
 

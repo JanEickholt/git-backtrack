@@ -751,7 +751,7 @@ func TestRenderCommitSuffixShowsEditedTimeAndMessage(t *testing.T) {
 		NewMessage: "tampered message",
 	}
 
-	suffix, width := renderCommitSuffix(change, false, false, "237")
+	suffix, width := renderCommitSuffix(change, false, false)
 	if !strings.Contains(suffix, "[time]") {
 		t.Fatalf("suffix missing time indicator: %q", suffix)
 	}

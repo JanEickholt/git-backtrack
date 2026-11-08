@@ -480,7 +480,7 @@ func TestValidateWarnsOnDateAfterChild(t *testing.T) {
 	}
 	found := false
 	for _, warning := range response.Warnings {
-		if warning.Code == "date_after_child" && strings.ToLower(warning.Hash) == strings.ToLower(bHash) {
+		if warning.Code == "date_after_child" && strings.EqualFold(warning.Hash, bHash) {
 			found = true
 		}
 	}
@@ -520,7 +520,7 @@ func TestValidateWarnsOnDateBeforeParent(t *testing.T) {
 	}
 	found := false
 	for _, warning := range response.Warnings {
-		if warning.Code == "date_before_parent" && strings.ToLower(warning.Hash) == strings.ToLower(bHash) {
+		if warning.Code == "date_before_parent" && strings.EqualFold(warning.Hash, bHash) {
 			found = true
 		}
 	}

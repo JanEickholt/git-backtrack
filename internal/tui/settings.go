@@ -6,7 +6,6 @@ import (
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/Jan/git-backtrack/internal/gitops"
 )
@@ -330,8 +329,8 @@ func (m Model) renderSettingsView() string {
 		valueStyle := statusStyle
 		if i == m.settingsIndex {
 			prefix = "> "
-			labelStyleToUse = labelStyle.Background(lipgloss.Color("237"))
-			valueStyle = statusStyle.Background(lipgloss.Color("237"))
+			labelStyleToUse = labelStyle.Background(selectionBackground)
+			valueStyle = statusStyle.Background(selectionBackground)
 		}
 		b.WriteString(prefix)
 		b.WriteString(labelStyleToUse.Render(row.label))
