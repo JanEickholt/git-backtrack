@@ -3,9 +3,11 @@ package gitops
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -57,6 +59,24 @@ func apply(t *testing.T, dir string, changes ...ForgeChange) *RewriteResult {
 		t.Fatalf("apply changes: %v", err)
 	}
 	return result
+}
+
+// applyPlan applies changes like apply and returns the plan it carried out.
+func applyPlan(t *testing.T, dir string, changes ...ForgeChange) *RewritePlan {
+	t.Helper()
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	rewriter := NewHistoryRewriter(repo)
+	plan, err := rewriter.Plan(changes)
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if _, err := rewriter.Apply(plan); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	return plan
 }
 
 func planErr(t *testing.T, dir string, changes ...ForgeChange) *PlanError {
@@ -136,6 +156,80 @@ func TestDroppingEveryMergedCommitRemovesTheMerge(t *testing.T) {
 	}
 	if subjects := strings.Join(strings.Fields(gitOutput(t, dir, "log", "--format=%s")), " "); subjects != "tail m1 pre base" {
 		t.Fatalf("log = %q, want linear tail m1 pre base", subjects)
+	}
+}
+
+// noFFHistory builds root -> one; side: side1 -> side2; a --no-ff merge of
+// side that could have fast-forwarded; after.
+func noFFHistory(t *testing.T) (dir string, c map[string]string) {
+	t.Helper()
+	dir = initGitRepo(t)
+	c = map[string]string{}
+	add := func(name string) {
+		commitFileAt(t, dir, name+".txt", name+"\n", name, "2024-01-01T00:00:00Z")
+		c[name] = rev(t, dir, "HEAD")
+	}
+	add("root")
+	add("one")
+	gitOutput(t, dir, "checkout", "-q", "-b", "side")
+	add("side1")
+	add("side2")
+	gitOutput(t, dir, "checkout", "-q", "main")
+	gitOutput(t, dir, "merge", "-q", "--no-ff", "side", "-m", "merge side")
+	c["merge"] = rev(t, dir, "HEAD")
+	add("after")
+	return dir, c
+}
+
+func TestNoFFMergeSurvivesWhileItMergesSomething(t *testing.T) {
+	for name, tc := range map[string]struct {
+		changes func(c map[string]string) []ForgeChange
+		files   string
+	}{
+		"fold side":      {func(c map[string]string) []ForgeChange { return fold(c["side1"], c["side1"], c["side2"]) }, "after.txt one.txt root.txt side1.txt side2.txt"},
+		"drop side tip":  {func(c map[string]string) []ForgeChange { return []ForgeChange{drop(c["side2"])} }, "after.txt one.txt root.txt side1.txt"},
+		"drop side base": {func(c map[string]string) []ForgeChange { return []ForgeChange{drop(c["side1"])} }, "after.txt one.txt root.txt side2.txt"},
+		"drop fork":      {func(c map[string]string) []ForgeChange { return []ForgeChange{drop(c["one"])} }, "after.txt root.txt side1.txt side2.txt"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, c := noFFHistory(t)
+			if plan := applyPlan(t, dir, tc.changes(c)...); len(plan.EmptiedMerges) != 0 {
+				t.Fatalf("emptied merges = %v, want none", plan.EmptiedMerges)
+			}
+			if got := headFiles(t, dir, "HEAD"); got != tc.files {
+				t.Fatalf("HEAD files = %q, want %q", got, tc.files)
+			}
+			if subject := strings.TrimSpace(gitOutput(t, dir, "log", "-1", "--format=%s", "HEAD~1")); subject != "merge side" {
+				t.Fatalf("HEAD~1 = %q, want the merge", subject)
+			}
+			if parents := strings.Fields(gitOutput(t, dir, "log", "-1", "--format=%P", "HEAD~1")); len(parents) != 2 {
+				t.Fatalf("merge parents = %v, want 2", parents)
+			}
+		})
+	}
+
+	dir, c := noFFHistory(t)
+	if plan := applyPlan(t, dir, drop(c["side1"]), drop(c["side2"])); len(plan.EmptiedMerges) != 1 || plan.EmptiedMerges[0] != plumbing.NewHash(c["merge"]) {
+		t.Fatalf("emptied merges = %v, want the merge once nothing is left to merge", plan.EmptiedMerges)
+	}
+	if subjects := strings.Join(strings.Fields(gitOutput(t, dir, "log", "--format=%s")), " "); subjects != "after one root" {
+		t.Fatalf("log = %q, want linear after one root", subjects)
+	}
+}
+
+// Dropping everything the mainline added since the fork leaves its first
+// parent an ancestor of the side; the merge still merges the side in.
+func TestDropMainlineSideOfMergeKeepsMerge(t *testing.T) {
+	dir, c := mergeHistory(t)
+	apply(t, dir, drop(c["m1"]))
+	if got := headFiles(t, dir, "HEAD"); got != "base.txt pre.txt s1.txt s2.txt tail.txt" {
+		t.Fatalf("HEAD files = %q", got)
+	}
+	if parents := strings.Fields(gitOutput(t, dir, "log", "-1", "--format=%P", "HEAD~1")); len(parents) != 2 {
+		t.Fatalf("merge parents = %v, want 2", parents)
+	}
+	if got := rev(t, dir, "HEAD~1^1"); got != c["pre"] {
+		t.Fatalf("merge first parent = %s, want pre", got)
 	}
 }
 
@@ -412,11 +506,13 @@ func TestOpenWorksFromSubdirectoryAndLinkedWorktree(t *testing.T) {
 	}
 }
 
-// TestRandomHistoriesDropProperty drops random commits from random merge-heavy
-// histories in which every commit adds its own file, so the expected result
-// is exact: the new tip holds the files of every surviving commit, and every
-// surviving commit keeps its subject, author and parent count.
-func TestRandomHistoriesDropProperty(t *testing.T) {
+// TestRandomHistoriesProperty drops and folds random commits of random
+// merge-heavy histories in which every commit adds its own file, so the
+// expected result is exact: the new tip holds the files of every commit not
+// dropped, every surviving commit keeps its subject and author, and a merge
+// survives, with both parents, exactly when a commit it merged in survives as
+// a commit of its own.
+func TestRandomHistoriesProperty(t *testing.T) {
 	merges := 0
 	t.Cleanup(func() {
 		if merges < 6 {
@@ -426,54 +522,69 @@ func TestRandomHistoriesDropProperty(t *testing.T) {
 	for seed := int64(1); seed <= 12; seed++ {
 		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
-			dir := initGitRepo(t)
-			commitFile(t, dir, "c0.txt", "0\n", "c0")
-			branches := []string{"main"}
-			for i := 1; i <= 14; i++ {
-				switch roll := rng.Intn(10); {
-				case roll < 2 && len(branches) < 3:
-					name := fmt.Sprintf("b%d", i)
-					gitOutput(t, dir, "checkout", "-q", "-b", name)
-					branches = append(branches, name)
-				case roll < 4 && len(branches) > 1:
-					from := branches[len(branches)-1]
-					branches = branches[:len(branches)-1]
-					gitOutput(t, dir, "checkout", "-q", branches[len(branches)-1])
-					gitOutput(t, dir, "merge", "-q", "--no-ff", from, "-m", fmt.Sprintf("merge %s", from))
-					gitOutput(t, dir, "branch", "-q", "-D", from)
-					continue
-				}
-				commitFile(t, dir, fmt.Sprintf("c%d.txt", i), fmt.Sprintf("%d\n", i), fmt.Sprintf("c%d", i))
-			}
-			for len(branches) > 1 {
-				from := branches[len(branches)-1]
-				branches = branches[:len(branches)-1]
-				gitOutput(t, dir, "checkout", "-q", branches[len(branches)-1])
-				gitOutput(t, dir, "merge", "-q", "--no-ff", from, "-m", "merge "+from)
-				gitOutput(t, dir, "branch", "-q", "-D", from)
-			}
+			dir := randomMergeHistory(t, rng)
 
-			type commit struct{ hash, subject, parents string }
+			type commit struct {
+				hash, subject string
+				parents       []string
+			}
 			var commits []commit
+			byHash := map[string]commit{}
 			for _, line := range strings.Split(strings.TrimSpace(gitOutput(t, dir, "log", "--format=%H|%s|%P")), "\n") {
 				parts := strings.SplitN(line, "|", 3)
-				commits = append(commits, commit{parts[0], parts[1], parts[2]})
-				if len(strings.Fields(parts[2])) > 1 {
+				c := commit{parts[0], parts[1], strings.Fields(parts[2])}
+				commits = append(commits, c)
+				byHash[c.hash] = c
+				if len(c.parents) > 1 {
 					merges++
 				}
 			}
+			isMerge := func(c commit) bool { return len(c.parents) > 1 }
+
 			var changes []ForgeChange
 			dropped := map[string]bool{}
 			for _, c := range commits {
-				if !strings.HasPrefix(c.subject, "merge") && rng.Intn(4) == 0 && len(dropped) < 4 {
+				if !isMerge(c) && rng.Intn(4) == 0 && len(dropped) < 4 {
 					changes = append(changes, drop(c.hash))
 					dropped[c.subject] = true
 				}
 			}
+			// Fold a random commit into an older one on its first-parent line,
+			// often across a merge.
+			vanished := maps.Clone(dropped)
+			if b := commits[rng.Intn(len(commits))]; !isMerge(b) && !dropped[b.subject] && len(b.parents) == 1 {
+				var older []commit
+				for c := byHash[b.parents[0]]; ; c = byHash[c.parents[0]] {
+					if !isMerge(c) && !dropped[c.subject] {
+						older = append(older, c)
+					}
+					if len(c.parents) == 0 {
+						break
+					}
+				}
+				if len(older) > 0 {
+					a := older[rng.Intn(len(older))]
+					changes = append(changes, fold(a.hash, a.hash, b.hash)...)
+					vanished[b.subject] = true
+				}
+			}
 			for i := len(commits) / 2; len(changes) == 0; i++ {
-				if c := commits[i%len(commits)]; !strings.HasPrefix(c.subject, "merge") {
+				if c := commits[i%len(commits)]; !isMerge(c) {
 					changes = append(changes, drop(c.hash))
 					dropped[c.subject] = true
+					vanished[c.subject] = true
+				}
+			}
+
+			wantMerges := map[string]bool{}
+			for _, c := range commits {
+				if !isMerge(c) {
+					continue
+				}
+				for _, merged := range strings.Fields(gitOutput(t, dir, "log", "--no-merges", "--format=%s", c.parents[0]+".."+c.parents[1])) {
+					if !vanished[merged] {
+						wantMerges[c.subject] = true
+					}
 				}
 			}
 
@@ -481,7 +592,7 @@ func TestRandomHistoriesDropProperty(t *testing.T) {
 
 			var want []string
 			for _, c := range commits {
-				if !strings.HasPrefix(c.subject, "merge") && !dropped[c.subject] {
+				if !isMerge(c) && !dropped[c.subject] {
 					want = append(want, c.subject+".txt")
 				}
 			}
@@ -491,20 +602,71 @@ func TestRandomHistoriesDropProperty(t *testing.T) {
 			if strings.Join(got, " ") != strings.Join(want, " ") {
 				t.Fatalf("tip files = %v, want %v", got, want)
 			}
+			gotMerges := map[string]bool{}
 			for _, line := range strings.Split(strings.TrimSpace(gitOutput(t, dir, "log", "--format=%s|%an|%P")), "\n") {
 				parts := strings.SplitN(line, "|", 3)
-				if dropped[parts[0]] {
-					t.Fatalf("dropped commit %s survived", parts[0])
+				subject, parents := parts[0], strings.Fields(parts[2])
+				if vanished[subject] {
+					t.Fatalf("commit %s survived although it was dropped or folded away", subject)
 				}
 				if parts[1] != "Test User" {
-					t.Fatalf("%s lost its author: %q", parts[0], parts[1])
+					t.Fatalf("%s lost its author: %q", subject, parts[1])
 				}
+				if strings.HasPrefix(subject, "merge") {
+					gotMerges[subject] = true
+					if len(parents) != 2 {
+						t.Fatalf("%s has %d parents, want 2", subject, len(parents))
+					}
+				}
+			}
+			if !maps.Equal(gotMerges, wantMerges) {
+				t.Fatalf("surviving merges = %v, want %v", slices.Sorted(maps.Keys(gotMerges)), slices.Sorted(maps.Keys(wantMerges)))
 			}
 			if out, err := gitOutputErr(dir, "fsck", "--no-progress", "--connectivity-only"); err != nil {
 				t.Fatalf("fsck: %v\n%s", err, out)
 			}
 		})
 	}
+}
+
+// randomMergeHistory commits c1..c14 across up to three stacked branches and
+// merges each branch back with --no-ff. Some commits land on the branch below
+// the current one, so merges are a mix of real ones and merges of branches
+// that could have fast-forwarded.
+func randomMergeHistory(t *testing.T, rng *rand.Rand) string {
+	t.Helper()
+	dir := initGitRepo(t)
+	commitFile(t, dir, "c0.txt", "0\n", "c0")
+	branches := []string{"main"}
+	mergeTop := func() {
+		from := branches[len(branches)-1]
+		branches = branches[:len(branches)-1]
+		gitOutput(t, dir, "checkout", "-q", branches[len(branches)-1])
+		gitOutput(t, dir, "merge", "-q", "--no-ff", from, "-m", "merge "+from)
+		gitOutput(t, dir, "branch", "-q", "-D", from)
+	}
+	for i := 1; i <= 14; i++ {
+		name := fmt.Sprintf("c%d", i)
+		switch roll := rng.Intn(10); {
+		case roll < 2 && len(branches) < 3:
+			branch := fmt.Sprintf("b%d", i)
+			gitOutput(t, dir, "checkout", "-q", "-b", branch)
+			branches = append(branches, branch)
+		case roll < 4 && len(branches) > 1:
+			mergeTop()
+			continue
+		case roll == 4 && len(branches) > 1:
+			gitOutput(t, dir, "checkout", "-q", branches[len(branches)-2])
+			commitFile(t, dir, name+".txt", fmt.Sprintf("%d\n", i), name)
+			gitOutput(t, dir, "checkout", "-q", branches[len(branches)-1])
+			continue
+		}
+		commitFile(t, dir, name+".txt", fmt.Sprintf("%d\n", i), name)
+	}
+	for len(branches) > 1 {
+		mergeTop()
+	}
+	return dir
 }
 
 func TestParseGitVersion(t *testing.T) {

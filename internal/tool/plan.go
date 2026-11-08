@@ -171,7 +171,7 @@ func rewriteWarnings(plan *gitops.RewritePlan) []Warning {
 		warnings = append(warnings, Warning{Code: "merge_dropped", Message: fmt.Sprintf("dropping this merge also removes the %d commit(s) it merged in from %s", plan.DroppedMerges[hash], plan.Branch.Short()), Hash: strings.ToLower(hash.String())})
 	}
 	for _, hash := range sortedHashes(plan.EmptiedMerges) {
-		warnings = append(warnings, Warning{Code: "merge_emptied", Message: "after the rewrite one parent of this merge already contains the other, so there is nothing left to merge and the merge commit is removed", Hash: strings.ToLower(hash.String())})
+		warnings = append(warnings, Warning{Code: "merge_emptied", Message: "every commit this merge brought in is dropped or folded away, so there is nothing left to merge and the merge commit is removed", Hash: strings.ToLower(hash.String())})
 	}
 	tags := make([]string, 0, len(plan.TagsOnRewritten))
 	for tag := range plan.TagsOnRewritten {

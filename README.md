@@ -173,7 +173,7 @@ Hashes may be full 40-character hashes or unambiguous hex prefixes of at least 7
 - `committer_matches_author` — an explicit `committer_date` equals the `author_date`.
 - `empty_edit` — an `edit` operation does not change anything.
 - `merge_dropped` — a dropped merge commit also removes the commits it merged in.
-- `merge_emptied` — after the rewrite a merge has nothing left to merge, so it disappears.
+- `merge_emptied` — every commit a merge brought in is dropped or folded away, so the merge has nothing left to merge and disappears. A merge that still brings in a commit stays a merge, including a `--no-ff` merge that could have fast-forwarded.
 - `tag_not_moved` — a tag points at a rewritten commit; tags never move, so it keeps the old history reachable.
 - `branch_not_moved` — another branch's tip is rewritten but it stays on the old history (checked out in another worktree, or all its commits were dropped).
 - `unsigned_commit` (apply with `--allow-unsigned`) — a rewritten commit was left unsigned because no key exists for its author.

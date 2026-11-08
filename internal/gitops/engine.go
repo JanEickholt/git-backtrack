@@ -70,6 +70,12 @@ func (r commitRef) isNone() bool { return r.node == nil && r.hash.IsZero() }
 // keeps reports whether r is the existing commit hash itself.
 func (r commitRef) keeps(hash plumbing.Hash) bool { return r.node == nil && r.hash == hash }
 
+// inPlace reports whether r is hash itself or its rewrite, rather than a
+// commit hash collapsed onto because it was dropped or folded away.
+func (r commitRef) inPlace(hash plumbing.Hash) bool {
+	return r.keeps(hash) || r.node != nil && r.node.original.Hash == hash
+}
+
 // finalHash is the commit id after materialization (zero for no commit).
 func (r commitRef) finalHash() plumbing.Hash {
 	if r.node != nil {
@@ -112,7 +118,7 @@ type RewritePlan struct {
 	Tip    plumbing.Hash
 
 	// EmptiedMerges lists merge commits removed because every commit they
-	// merged in was dropped, leaving nothing to merge.
+	// merged in was dropped or folded away, leaving nothing to merge.
 	EmptiedMerges []plumbing.Hash
 	// TagsOnRewritten maps tag refs to the rewritten commit they keep
 	// pointing at (tags never move).
@@ -603,9 +609,7 @@ func (hr *HistoryRewriter) planCommit(plan *RewritePlan, hash plumbing.Hash) err
 	}
 	newParents := nonEmptyRefs(parents)
 	if len(commit.ParentHashes) > 1 && !allRewrittenInPlace(parents, commit.ParentHashes) {
-		// A parent collapsed onto another commit, so the remaining parents may
-		// now be redundant.
-		newParents = plan.independentRefs(newParents)
+		newParents = plan.mergeParents(parents, commit.ParentHashes)
 		if len(newParents) <= 1 {
 			only := firstOrNone(newParents)
 			onlyTree, err := hr.treeOfRef(plan, only)
@@ -638,12 +642,9 @@ func (p *RewritePlan) settle(hash plumbing.Hash, place, became commitRef) {
 	p.report[hash] = became
 }
 
-// allRewrittenInPlace reports whether every parent maps to itself or to its
-// own rewrite, rather than to a commit it collapsed onto because it was
-// dropped or folded away.
 func allRewrittenInPlace(refs []commitRef, parents []plumbing.Hash) bool {
 	for i, parent := range parents {
-		if !refs[i].keeps(parent) && (refs[i].node == nil || refs[i].node.original.Hash != parent) {
+		if !refs[i].inPlace(parent) {
 			return false
 		}
 	}
@@ -790,32 +791,48 @@ func parseGitVersion(out string) ([2]int, bool) {
 	return version, true
 }
 
-// independentRefs drops parents that are ancestors of (or equal to) another
-// parent in the rewritten history, keeping the original order. A merge whose
-// merged-in side was dropped entirely would otherwise point at an ancestor.
-func (p *RewritePlan) independentRefs(refs []commitRef) []commitRef {
-	var kept []commitRef
+// mergeParents returns the parents a rewritten merge keeps: the first parent
+// always, and each other parent unless every commit it merged in was dropped
+// or folded away. Dropped roots and duplicates are removed.
+func (p *RewritePlan) mergeParents(refs []commitRef, original []plumbing.Hash) []commitRef {
+	kept := make([]commitRef, 0, len(refs))
 	for i, ref := range refs {
-		redundant := false
-		for j, other := range refs {
-			if i == j {
-				continue
-			}
-			if sameRef(ref, other) {
-				if j < i {
-					redundant = true
-				}
-				continue
-			}
-			if p.isRewrittenAncestor(ref, other) {
-				redundant = true
-			}
+		duplicate := slices.ContainsFunc(kept, func(k commitRef) bool { return sameRef(k, ref) })
+		if ref.isNone() || duplicate || i > 0 && p.lostMergedCommits(i, refs, original) {
+			continue
 		}
-		if !redundant {
-			kept = append(kept, ref)
-		}
+		kept = append(kept, ref)
 	}
 	return kept
+}
+
+// lostMergedCommits reports whether merge parent i now resolves to, or is an
+// ancestor of, another parent although it was not in the original history.
+// Redundancy the original merge already had, as in a --no-ff merge of a branch
+// that could have fast-forwarded, does not count: that merge keeps its shape.
+func (p *RewritePlan) lostMergedCommits(i int, refs []commitRef, original []plumbing.Hash) bool {
+	if refs[i].inPlace(original[i]) {
+		// Every commit reachable from a rewritten parent rewrites one of that
+		// parent's original ancestors, so no other parent reaches this one
+		// unless the original did.
+		return false
+	}
+	reachable := false
+	for k, other := range refs {
+		if k != i && !other.isNone() && !sameRef(other, refs[i]) && p.isRewrittenAncestor(refs[i], other) {
+			reachable = true
+			break
+		}
+	}
+	if !reachable {
+		return false
+	}
+	for k, other := range original {
+		if k != i && (other == original[i] || p.isOriginalAncestor(original[i], other)) {
+			return false
+		}
+	}
+	return true
 }
 
 func sameRef(a, b commitRef) bool { return a.node == b.node && a.hash == b.hash }
