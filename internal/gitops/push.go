@@ -159,6 +159,10 @@ func tokenPushURL(remoteURL, forge string) (string, error) {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return "", fmt.Errorf("unsupported remote URL for %s token push: %s", forge, remoteURL)
 	}
+	if u.Scheme == "ssh" {
+		// The SSH user and port mean nothing to the forge's HTTPS endpoint.
+		u.Scheme, u.Host = "https", u.Hostname()
+	}
 	if u.Scheme != "https" {
 		return "", fmt.Errorf("unsupported remote URL scheme for token push: %s", u.Scheme)
 	}

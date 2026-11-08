@@ -11,6 +11,8 @@ func TestTokenPushURL(t *testing.T) {
 		{name: "https", in: "https://github.com/acme/repo.git", want: "https://github.com/acme/repo.git"},
 		{name: "https credentials", in: "https://old:secret@gitlab.com/acme/repo.git", want: "https://gitlab.com/acme/repo.git"},
 		{name: "ssh", in: "git@github.com:acme/repo.git", want: "https://github.com/acme/repo.git"},
+		{name: "ssh url", in: "ssh://git@github.com/acme/repo.git", want: "https://github.com/acme/repo.git"},
+		{name: "ssh url with port", in: "ssh://git@gitlab.example.com:2222/acme/repo.git", want: "https://gitlab.example.com/acme/repo.git"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
