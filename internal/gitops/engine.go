@@ -3,6 +3,7 @@ package gitops
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/go-git/go-git/v5/plumbing"
@@ -673,6 +674,9 @@ func (hr *HistoryRewriter) mergeTrees(commit, base, ours, theirs plumbing.Hash) 
 	case base == theirs:
 		return ours, nil
 	}
+	if err := hr.requireReplayGit(); err != nil {
+		return plumbing.ZeroHash, err
+	}
 	out, err := hr.gitOutput(hr.repo.path, "merge-tree", "--write-tree", "-z", "--name-only", "--no-messages",
 		"--merge-base="+base.String(), ours.String(), theirs.String())
 	fields := strings.Split(out, "\x00")
@@ -690,6 +694,54 @@ func (hr *HistoryRewriter) mergeTrees(commit, base, ours, theirs plumbing.Hash) 
 		return plumbing.ZeroHash, fmt.Errorf("replay commit %s: unexpected merge-tree output %q", shortHash(commit), out)
 	}
 	return plumbing.NewHash(fields[0]), nil
+}
+
+// minReplayGit is the first git whose merge-tree takes plain trees for all
+// three sides of a merge (2.45, April 2024).
+var minReplayGit = [2]int{2, 45}
+
+// requireReplayGit fails early with a clear message on a git too old to
+// replay commits; edit-only rewrites never get here.
+func (hr *HistoryRewriter) requireReplayGit() error {
+	if hr.replayGitChecked {
+		return hr.replayGitErr
+	}
+	hr.replayGitChecked = true
+	out, err := hr.gitOutput(hr.repo.path, "version")
+	if err != nil {
+		hr.replayGitErr = err
+		return err
+	}
+	version, ok := parseGitVersion(out)
+	if !ok {
+		return nil // unknown format, e.g. a vendor build: let merge-tree decide
+	}
+	if version[0] < minReplayGit[0] || version[0] == minReplayGit[0] && version[1] < minReplayGit[1] {
+		hr.replayGitErr = fmt.Errorf("dropping or folding commits replays history with git merge-tree, which needs git %d.%d or newer (found %d.%d)", minReplayGit[0], minReplayGit[1], version[0], version[1])
+	}
+	return hr.replayGitErr
+}
+
+// parseGitVersion reads major and minor from `git version` output such as
+// "git version 2.39.3 (Apple Git-146)" or "git version 2.47.1.windows.1".
+func parseGitVersion(out string) ([2]int, bool) {
+	fields := strings.Fields(out)
+	if len(fields) < 3 || fields[0] != "git" || fields[1] != "version" {
+		return [2]int{}, false
+	}
+	parts := strings.SplitN(fields[2], ".", 3)
+	if len(parts) < 2 {
+		return [2]int{}, false
+	}
+	var version [2]int
+	for i := range version {
+		n, err := strconv.Atoi(parts[i])
+		if err != nil {
+			return [2]int{}, false
+		}
+		version[i] = n
+	}
+	return version, true
 }
 
 // independentRefs drops parents that are ancestors of (or equal to) another

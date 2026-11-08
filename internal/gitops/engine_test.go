@@ -506,3 +506,19 @@ func TestRandomHistoriesDropProperty(t *testing.T) {
 		})
 	}
 }
+
+func TestParseGitVersion(t *testing.T) {
+	for out, want := range map[string][2]int{
+		"git version 2.56.0\n":                 {2, 56},
+		"git version 2.39.3 (Apple Git-146)\n": {2, 39},
+		"git version 2.47.1.windows.1\n":       {2, 47},
+		"git version 3.0.0.rc1\n":              {3, 0},
+	} {
+		if got, ok := parseGitVersion(out); !ok || got != want {
+			t.Errorf("parseGitVersion(%q) = %v, %v; want %v", out, got, ok, want)
+		}
+	}
+	if _, ok := parseGitVersion("hub version 2.14"); ok {
+		t.Error("parsed a version out of unrelated output")
+	}
+}

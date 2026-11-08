@@ -15,6 +15,9 @@ type HistoryRewriter struct {
 	// key is available for some author; those commits are reported in
 	// RewriteResult.Unsigned instead of failing the rewrite.
 	AllowUnsigned bool
+
+	replayGitChecked bool
+	replayGitErr     error
 }
 
 func NewHistoryRewriter(repo *Repository) *HistoryRewriter {
