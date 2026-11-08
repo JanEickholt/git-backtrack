@@ -113,7 +113,7 @@ git-backtrack backups --path . --json
 git-backtrack restore --path . --json --yes
 ```
 
-Every response is one JSON object with `ok`, and `errors`/`warnings` arrays of `{code, message, hash?}` objects. Exit status 0 means success, 1 that the request was understood but refused or failed (plan errors, replay conflicts, missing `--yes`, repository or git failures), and 2 an invalid invocation (unknown command or flag, malformed flag value, missing or unreadable plan file, malformed plan JSON, invalid filter); invocation errors are JSON too (`unknown_command`, `invalid_flag`). Add `--compact` to any command for single-line JSON.
+Every response is one JSON object with `ok`, and `errors`/`warnings` arrays of `{code, message, hash?}` objects. Exit status 0 means success, 1 that the request was understood but refused or failed (plan errors, replay conflicts, missing `--yes`, repository or git failures), and 2 an invalid invocation (unknown command or flag, malformed flag value, missing or unreadable plan file, malformed plan JSON, invalid filter); invocation errors are JSON too (`unknown_command`, `invalid_flag`). A failed `list` or `backups` prints only `ok`, `errors` and, once resolved, `ref` and `head`. Add `--compact` to any command for single-line JSON.
 
 ### list
 
@@ -129,7 +129,10 @@ git-backtrack list --path . --json --author "Alice" --email "@example\.com$"
 git-backtrack list --path . --json --stats             # include additions/deletions per commit
 git-backtrack list --path . --json --fields hash,author_date,subject
 git-backtrack list --path . --json --all               # or --limit 0
+git-backtrack list --path . --json --ref v1.2          # a tag, remote branch, hash or HEAD~3 works too
 ```
+
+`--ref` (default `HEAD`) takes what git takes; annotated tags are peeled to their commit, and a local branch wins over a tag of the same name. `ref` in the response is the full ref name, or the commit hash for a revision such as `HEAD~3`.
 
 `--author` is a git regular expression matched against the author's `Name <email>`; `--email` (alias `--mail`) is a case-insensitive regular expression matched against the author email alone. Given together, a commit must match both. `--fields` projects each commit onto the named keys (`hash`, `short_hash`, `parents`, `author_name`, `author_email`, `author_date`, `subject`, `message`, `additions`, `deletions`).
 

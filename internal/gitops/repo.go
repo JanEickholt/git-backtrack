@@ -415,11 +415,34 @@ func (r *Repository) GetHead() (*plumbing.Reference, error) {
 	return r.repo.Head()
 }
 
-func (r *Repository) GetReference(refName string) (*plumbing.Reference, error) {
-	if err := r.Reload(); err != nil {
-		return nil, err
+// ResolveRevision resolves what git accepts as a revision (a branch, tag,
+// remote branch, hash, or an expression like HEAD~2) to a commit, peeling
+// annotated tags. Unlike git, a local branch wins over a tag of the same
+// name, since branches are what gets rewritten. refName is the full name of
+// the ref the revision names ("HEAD" while detached), or "" when it names
+// none.
+func (r *Repository) ResolveRevision(revision string) (refName string, commit plumbing.Hash, err error) {
+	if revision == "" {
+		revision = "HEAD"
 	}
-	return r.repo.Reference(plumbing.ReferenceName(refName), true)
+	if strings.HasPrefix(revision, "-") {
+		return "", plumbing.ZeroHash, fmt.Errorf("%q is not a revision", revision)
+	}
+	if !strings.HasPrefix(revision, "refs/") && revision != "HEAD" {
+		if _, err := r.gitOutput("show-ref", "--verify", "--quiet", "refs/heads/"+revision); err == nil {
+			revision = "refs/heads/" + revision
+		}
+	}
+	// Peeled in a second step: a suffix would change what :/<text> searches.
+	object, err := r.gitOutput("rev-parse", "--verify", "--quiet", revision)
+	if err == nil {
+		object, err = r.gitOutput("rev-parse", "--verify", "--quiet", strings.TrimSpace(object)+"^{commit}")
+	}
+	if err != nil {
+		return "", plumbing.ZeroHash, fmt.Errorf("%q does not name a commit", revision)
+	}
+	name, _ := r.gitOutput("rev-parse", "--symbolic-full-name", revision)
+	return strings.TrimSpace(name), plumbing.NewHash(strings.TrimSpace(object)), nil
 }
 
 func (r *Repository) ListBranches() ([]string, error) {

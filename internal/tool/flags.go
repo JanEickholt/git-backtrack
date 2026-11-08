@@ -8,9 +8,13 @@ import (
 	"slices"
 )
 
-// failureResponse is what a command prints when it cannot even start.
+// failureResponse is what a command prints when it cannot even start, and
+// what list and backups print when they fail: the ref and commit list had
+// resolved by then, if any, and the errors.
 type failureResponse struct {
 	OK     bool    `json:"ok"`
+	Ref    string  `json:"ref,omitempty"`
+	Head   string  `json:"head,omitempty"`
 	Errors []Error `json:"errors"`
 }
 

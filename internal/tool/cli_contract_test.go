@@ -188,3 +188,42 @@ func mustJSON(t *testing.T, value any) []byte {
 	}
 	return data
 }
+
+// --ref takes what git takes: branches (preferred over a tag of the same
+// name), annotated tags, which are peeled, and revisions like HEAD~1. A
+// failed list prints only ok and errors.
+func TestListResolvesRefsLikeGit(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "a")
+	commitFile(t, dir, "b.txt", "b\n", "b")
+	first := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD~1"))
+	gitOutput(t, dir, "tag", "-a", "v1", "-m", "release", "HEAD~1")
+	gitOutput(t, dir, "tag", "main", "HEAD~1")
+	for _, tc := range []struct {
+		ref, wantRef, wantHead string
+		wantTotal              int
+	}{
+		{"v1", "refs/tags/v1", first, 1},
+		{"HEAD~1", first, first, 1},
+		{"main", "refs/heads/main", head(t, dir), 2},
+	} {
+		response := runListResponse(t, dir, "--ref", tc.ref)
+		if response.Ref != tc.wantRef || response.Head != tc.wantHead || response.Total != tc.wantTotal {
+			t.Errorf("--ref %s: ref %q head %s total %d, want %q %s %d", tc.ref, response.Ref, response.Head, response.Total, tc.wantRef, tc.wantHead, tc.wantTotal)
+		}
+	}
+
+	status, response, _ := runRaw(t, "list", "--path", dir, "--ref", "nope")
+	if status != 1 || firstErrorCode(response) != "resolve_ref_failed" {
+		t.Fatalf("--ref nope: status %d response %v, want 1 resolve_ref_failed", status, response)
+	}
+	for _, key := range []string{"ref", "head", "total", "commits"} {
+		if _, ok := response[key]; ok {
+			t.Errorf("failed list prints %q: %v", key, response)
+		}
+	}
+
+	if status, response := validateRaw(t, dir, Plan{Version: 1, Ref: "v1", ExpectedHead: first, Operations: []PlanOperation{{Op: "edit", Hash: first, Message: stringPtr("x")}}}); status != 1 || len(response.Errors) == 0 || response.Errors[0].Code != "ref_not_branch" {
+		t.Fatalf("plan on a tag: status %d errors %+v, want ref_not_branch", status, response.Errors)
+	}
+}

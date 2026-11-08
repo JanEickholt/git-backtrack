@@ -272,7 +272,7 @@ func runList(args []string, stdout io.Writer, stderr io.Writer) int {
 	if fields2 != "" {
 		parsed, fieldErr := parseListFields(fields2)
 		if fieldErr != nil {
-			writeJSON(stdout, ListResponse{OK: false, Errors: []Error{errorObject(fieldErr.code, fieldErr.message)}}, *compact)
+			writeJSON(stdout, failureResponse{Errors: []Error{errorObject(fieldErr.code, fieldErr.message)}}, *compact)
 			return 2
 		}
 		projection = parsed
@@ -280,29 +280,29 @@ func runList(args []string, stdout io.Writer, stderr io.Writer) int {
 	includeStats := *stats || projection.wantsStats()
 	filter, filterErr := buildListFilter(*date, *dateRange, firstNonEmpty(*since, *after), firstNonEmpty(*until, *before), *author, firstNonEmpty(*email, *mail))
 	if filterErr != nil {
-		writeJSON(stdout, ListResponse{OK: false, Errors: []Error{errorObject(filterErr.code, filterErr.message)}}, *compact)
+		writeJSON(stdout, failureResponse{Errors: []Error{errorObject(filterErr.code, filterErr.message)}}, *compact)
 		return 2
 	}
 	repo, err := gitops.Open(*repoPath)
 	if err != nil {
-		writeJSON(stdout, ListResponse{OK: false, Errors: []Error{errorObject("open_repository_failed", err.Error())}}, *compact)
+		writeJSON(stdout, failureResponse{Errors: []Error{errorObject("open_repository_failed", err.Error())}}, *compact)
 		return 1
 	}
 	ref, refHash, branch, err := resolveRef(repo, *refArg)
 	if err != nil {
-		writeJSON(stdout, ListResponse{OK: false, Errors: []Error{errorObject("resolve_ref_failed", err.Error())}}, *compact)
+		writeJSON(stdout, failureResponse{Errors: []Error{errorObject("resolve_ref_failed", err.Error())}}, *compact)
 		return 1
 	}
 	total, err := repo.CountCommitsFromRef(ref, filter)
 	if err != nil {
-		writeJSON(stdout, ListResponse{OK: false, Ref: ref, Head: refHash, Errors: []Error{errorObject("count_commits_failed", err.Error())}}, *compact)
+		writeJSON(stdout, failureResponse{Ref: ref, Head: refHash, Errors: []Error{errorObject("count_commits_failed", err.Error())}}, *compact)
 		return 1
 	}
 
 	effectiveLimit, effectiveOffset, remaining, truncated := listWindow(total, *limit, *offset, *all)
 	commits, err := repo.ListCommitsFromRefWindowWithStats(ref, includeStats, effectiveLimit, effectiveOffset, filter)
 	if err != nil {
-		writeJSON(stdout, ListResponse{OK: false, Ref: ref, Head: refHash, Errors: []Error{errorObject("list_commits_failed", err.Error())}}, *compact)
+		writeJSON(stdout, failureResponse{Ref: ref, Head: refHash, Errors: []Error{errorObject("list_commits_failed", err.Error())}}, *compact)
 		return 1
 	}
 
@@ -514,13 +514,13 @@ func runBackups(args []string, stdout io.Writer, stderr io.Writer) int {
 
 	repo, err := gitops.Open(*repoPath)
 	if err != nil {
-		writeJSON(stdout, BackupsResponse{OK: false, Errors: []Error{errorObject("open_repository_failed", err.Error())}}, *compact)
+		writeJSON(stdout, failureResponse{Errors: []Error{errorObject("open_repository_failed", err.Error())}}, *compact)
 		return 1
 	}
 	rewriter := gitops.NewHistoryRewriter(repo)
 	backups, err := rewriter.ListBackups()
 	if err != nil {
-		writeJSON(stdout, BackupsResponse{OK: false, Errors: []Error{errorObject("list_backups_failed", err.Error())}}, *compact)
+		writeJSON(stdout, failureResponse{Errors: []Error{errorObject("list_backups_failed", err.Error())}}, *compact)
 		return 1
 	}
 
@@ -609,7 +609,7 @@ func toolHelp() HelpResponse {
 		},
 		Commands: []CommandHelp{
 			{Name: "help", Usage: "git-backtrack help --json", Description: "Print this machine-readable tool contract.", Flags: []string{"--json", "--compact"}},
-			{Name: "list", Usage: "git-backtrack list --path . --json [--ref main] [--limit N] [--offset N] [--date YYYY-MM-DD] [--date-range YYYY-MM-DD..YYYY-MM-DD] [--author PATTERN] [--email PATTERN] [--stats] [--fields hash,author_date,...] [--all]", Description: "List commits reachable from a ref, newest first in topological order, and return current head metadata. Only commits reachable from the ref you name are returned; backup refs appear only when explicitly named via --ref. Defaults to the 5 newest commits; a bare number is shorthand for --limit. Pass --offset to skip newer ones, date/author filters to narrow results (--author is a git regular expression matched against \"Name <email>\", --email a case-insensitive regular expression matched against the email alone; given together a commit must match both), --stats for additions/deletions, --fields to project only the keys you need (smaller responses), or --all / --limit 0 for every reachable commit.", Flags: []string{"--path <repo>", "--ref <ref-or-branch>", "--limit <n>", "--offset <n>", "--date <yyyy-mm-dd>", "--date-range <yyyy-mm-dd..yyyy-mm-dd>", "--since <date>", "--after <date>", "--until <date>", "--before <date>", "--author <pattern>", "--email <pattern>", "--mail <pattern>", "--stats", "--fields <name,name>", "--all", "--json", "--compact"}},
+			{Name: "list", Usage: "git-backtrack list --path . --json [--ref main] [--limit N] [--offset N] [--date YYYY-MM-DD] [--date-range YYYY-MM-DD..YYYY-MM-DD] [--author PATTERN] [--email PATTERN] [--stats] [--fields hash,author_date,...] [--all]", Description: "List commits reachable from a ref, newest first in topological order, and return current head metadata. --ref takes what git takes: a branch, tag (annotated tags are peeled), remote branch, hash or revision such as HEAD~2; a local branch wins over a tag of the same name. Only commits reachable from the ref you name are returned; backup refs appear only when explicitly named via --ref. Defaults to the 5 newest commits; a bare number is shorthand for --limit. Pass --offset to skip newer ones, date/author filters to narrow results (--author is a git regular expression matched against \"Name <email>\", --email a case-insensitive regular expression matched against the email alone; given together a commit must match both), --stats for additions/deletions, --fields to project only the keys you need (smaller responses), or --all / --limit 0 for every reachable commit.", Flags: []string{"--path <repo>", "--ref <revision>", "--limit <n>", "--offset <n>", "--date <yyyy-mm-dd>", "--date-range <yyyy-mm-dd..yyyy-mm-dd>", "--since <date>", "--after <date>", "--until <date>", "--before <date>", "--author <pattern>", "--email <pattern>", "--mail <pattern>", "--stats", "--fields <name,name>", "--all", "--json", "--compact"}},
 			{Name: "validate", Usage: "git-backtrack validate --path . --plan plan.json --json", Description: "Validate a rewrite plan and return normalized resolved operations. The whole rewrite is replayed in memory (no commit is written, no ref moves), so replay conflicts and structural problems are reported here; this may leave unreferenced tree objects that git gc prunes.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact"}},
 			{Name: "apply", Usage: "git-backtrack apply --path . --plan plan.json --json --yes [--allow-unsigned]", Description: "Validate then apply a rewrite plan to the plan's local branch (it does not have to be checked out; if it is, the index and working tree follow). Requires --yes and creates a backup for real rewrites. Other local branches whose tip is a rewritten commit move along. Rewritten commits are signed per git config (commit.gpgsign, user.signingkey, gpg.format) or per-email keys from `git-backtrack auth set`; if a required signature cannot be made, apply fails with signing_failed and no ref moves. --allow-unsigned instead leaves commits whose author has no key unsigned and reports them as unsigned_commit warnings.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact", "--yes", "--allow-unsigned"}},
 			{Name: "backups", Usage: "git-backtrack backups --path . --json", Description: "List all backups, oldest first. kind is rewrite for backups taken by apply and restore for the undo backups taken by restore.", Flags: []string{"--path <repo>", "--json", "--compact"}},
@@ -651,7 +651,7 @@ func toolHelp() HelpResponse {
 			"apply":    "{ok, ref, head (pre-rewrite tip), new_head (tip after rewrite), summary, backup_ref, changed_refs{old_hash: new_hash, a dropped commit maps to the commit now in its place and a dropped root to \"\"}, updated_refs[], warnings[], errors[]}",
 			"backups":  "{ok, backups[{name, ref, kind, created_at}], errors[]}",
 			"restore":  "{ok, backup_ref, undo_backup_ref, restored_refs[], warnings[], errors[]}",
-			"failure":  "{ok: false, errors[]} for invocation errors (unknown_command, invalid_flag)",
+			"failure":  "{ok: false, ref?, head?, errors[]} for invocation errors (unknown_command, invalid_flag) and whenever list or backups fail",
 		},
 		ErrorCodes: []string{
 			"ambiguous_hash",
@@ -1411,32 +1411,23 @@ func seenOperation(seen map[string]string, hash string, op string) string {
 	return ""
 }
 
-func resolveRef(repo *gitops.Repository, refArg string) (string, string, string, error) {
-	refArg = strings.TrimSpace(refArg)
-	if refArg == "" || refArg == "HEAD" {
-		ref, err := repo.GetHead()
-		if err != nil {
-			return "", "", "", err
-		}
-		branch := ""
-		if ref.Name().IsBranch() {
-			branch = ref.Name().Short()
-		}
-		return ref.Name().String(), strings.ToLower(ref.Hash().String()), branch, nil
-	}
-	canonical := refArg
-	if !strings.HasPrefix(canonical, "refs/") {
-		canonical = "refs/heads/" + canonical
-	}
-	ref, err := repo.GetReference(canonical)
+// resolveRef resolves --ref or a plan's ref like git does (see
+// ResolveRevision): it returns the full ref name, or the commit hash for a
+// revision that names no ref, the commit it points at, and the branch name
+// when it is a local branch.
+func resolveRef(repo *gitops.Repository, refArg string) (ref, head, branch string, err error) {
+	name, commit, err := repo.ResolveRevision(strings.TrimSpace(refArg))
 	if err != nil {
 		return "", "", "", err
 	}
-	branch := ""
-	if ref.Name().IsBranch() {
-		branch = ref.Name().Short()
+	head = strings.ToLower(commit.String())
+	if name == "" {
+		name = head
 	}
-	return ref.Name().String(), strings.ToLower(ref.Hash().String()), branch, nil
+	if refName := plumbing.ReferenceName(name); refName.IsBranch() {
+		branch = refName.Short()
+	}
+	return name, head, branch, nil
 }
 
 func readPlan(path string) (Plan, error) {
