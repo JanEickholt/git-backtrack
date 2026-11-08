@@ -27,8 +27,6 @@ type Repository struct {
 }
 
 type LogFilter struct {
-	Since  string
-	Before string
 	// Author is a git regular expression matched against "Name <email>".
 	Author string
 	// Email is a regular expression matched case-insensitively against the
@@ -36,21 +34,27 @@ type LogFilter struct {
 	// is why it runs here instead of as a second git --author (git ORs
 	// those).
 	Email string
+	// FromDay and ToDay bound the author date's calendar day, YYYY-MM-DD and
+	// inclusive, read in each commit's own time zone; empty is unbounded.
+	FromDay, ToDay string
+	// After and Before bound the author date as instants, inclusive; zero is
+	// unbounded. Dates are filtered here because git's --since and --before
+	// read the committer date and stop early on out-of-order dates.
+	After, Before time.Time
 }
 
-// GitArgs returns the git log arguments for every filter except Email.
+// GitArgs returns the git log arguments for the filters git applies.
 func (f LogFilter) GitArgs() []string {
-	args := make([]string, 0, 3)
-	if f.Since != "" {
-		args = append(args, "--since="+f.Since)
+	if f.Author == "" {
+		return nil
 	}
-	if f.Before != "" {
-		args = append(args, "--before="+f.Before)
-	}
-	if f.Author != "" {
-		args = append(args, "--author="+f.Author)
-	}
-	return args
+	return []string{"--author=" + f.Author}
+}
+
+// filtersHere reports whether a filter runs here rather than in git, so git
+// can neither page nor count on its own.
+func (f LogFilter) filtersHere() bool {
+	return f.Email != "" || f.FromDay != "" || f.ToDay != "" || !f.After.IsZero() || !f.Before.IsZero()
 }
 
 // EmailPattern compiles Email, or returns nil when there is none.
@@ -65,14 +69,18 @@ func (f LogFilter) EmailPattern() (*regexp.Regexp, error) {
 	return pattern, nil
 }
 
-func filterByEmail(commits []CommitInfo, pattern *regexp.Regexp) []CommitInfo {
-	matched := commits[:0]
-	for _, commit := range commits {
-		if pattern.MatchString(commit.AuthorEmail) {
-			matched = append(matched, commit)
-		}
+// keep reports whether commit passes the email and author date filters.
+func (f LogFilter) keep(commit CommitInfo, email *regexp.Regexp) bool {
+	day := commit.AuthorDate.Format("2006-01-02")
+	switch {
+	case email != nil && !email.MatchString(commit.AuthorEmail):
+		return false
+	case f.FromDay != "" && day < f.FromDay, f.ToDay != "" && day > f.ToDay:
+		return false
+	case !f.After.IsZero() && commit.AuthorDate.Before(f.After), !f.Before.IsZero() && commit.AuthorDate.After(f.Before):
+		return false
 	}
-	return matched
+	return true
 }
 
 // Open opens the repository containing path: any directory of a working
@@ -141,23 +149,28 @@ func (r *Repository) ListCommitsFromRefWindowWithStats(refName string, includeSt
 	if err != nil {
 		return nil, err
 	}
+	here := filter.filtersHere()
 	args := append([]string{"--topo-order"}, filter.GitArgs()...)
-	// git pages by itself unless the email filter still has to run here.
-	if email == nil && offset > 0 {
+	if !here && offset > 0 {
 		args = append(args, "--skip="+strconv.Itoa(offset))
 	}
-	if email == nil && limit > 0 {
+	if !here && limit > 0 {
 		args = append(args, "--max-count="+strconv.Itoa(limit))
 	}
 	args = append(args, refName)
 
-	commits, err := r.listCommitInfo(includeStats && email == nil, args...)
+	commits, err := r.listCommitInfo(includeStats && !here, args...)
 	if err != nil {
 		return nil, err
 	}
-	if email != nil {
-		commits = filterByEmail(commits, email)
-		commits = commits[min(max(offset, 0), len(commits)):]
+	if here {
+		kept := commits[:0]
+		for _, commit := range commits {
+			if filter.keep(commit, email) {
+				kept = append(kept, commit)
+			}
+		}
+		commits = kept[min(max(offset, 0), len(kept)):]
 		if limit > 0 && len(commits) > limit {
 			commits = commits[:limit]
 		}
@@ -184,7 +197,7 @@ func (r *Repository) ListCommitsFromRefWindowWithStats(refName string, includeSt
 }
 
 func (r *Repository) CountCommitsFromRef(refName string, filter LogFilter) (int, error) {
-	if filter.Email != "" {
+	if filter.filtersHere() {
 		commits, err := r.ListCommitsFromRefWindowWithStats(refName, false, 0, 0, filter)
 		return len(commits), err
 	}
@@ -200,6 +213,13 @@ func (r *Repository) CountCommitsFromRef(refName string, filter LogFilter) (int,
 		return 0, fmt.Errorf("parse commit count: %w", err)
 	}
 	return count, nil
+}
+
+// CheckAuthorPattern reports whether git can compile pattern as an --author
+// filter, with the repository's own regex settings.
+func (r *Repository) CheckAuthorPattern(pattern string) error {
+	_, err := r.gitOutput("rev-list", "--max-count=0", "--all", "--author="+pattern)
+	return err
 }
 
 func (r *Repository) ListAllCommitsWithGraphOrderAndStats(order GraphOrder, includeStats bool) ([]CommitInfo, *Graph, error) {

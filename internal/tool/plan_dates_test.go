@@ -328,3 +328,20 @@ func TestEditChangeParsesCommitterDate(t *testing.T) {
 		t.Fatalf("err = %v, want invalid_committer_date", err)
 	}
 }
+
+// An edit that sets fields to the values they already have changes nothing:
+// it gets empty_edit and leaves the commit, committer date included, alone.
+func TestEditToCurrentValuesIsEmpty(t *testing.T) {
+	dir, hashes, head := buildDatedRepo(t)
+	date, name, email := "2024-01-02T09:00:00Z", "Test User", "test@example.com"
+	path := writePlan(t, dir, Plan{Version: 1, Ref: "refs/heads/main", ExpectedHead: head, Operations: []PlanOperation{
+		{Op: "edit", Hash: hashes[1], AuthorDate: &date, AuthorName: &name, AuthorEmail: &email},
+	}})
+	response := runValidateResponse(t, dir, path)
+	if len(response.Warnings) != 1 || response.Warnings[0].Code != "empty_edit" {
+		t.Fatalf("warnings = %+v, want empty_edit", response.Warnings)
+	}
+	if response.Summary == nil || response.Summary.CommitsRewritten != 0 || response.Summary.DatesChanged != 0 {
+		t.Fatalf("summary = %+v, want nothing rewritten and no date changed", response.Summary)
+	}
+}

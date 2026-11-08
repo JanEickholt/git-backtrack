@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -225,5 +226,81 @@ func TestListResolvesRefsLikeGit(t *testing.T) {
 
 	if status, response := validateRaw(t, dir, Plan{Version: 1, Ref: "v1", ExpectedHead: first, Operations: []PlanOperation{{Op: "edit", Hash: first, Message: stringPtr("x")}}}); status != 1 || len(response.Errors) == 0 || response.Errors[0].Code != "ref_not_branch" {
 		t.Fatalf("plan on a tag: status %d errors %+v, want ref_not_branch", status, response.Errors)
+	}
+}
+
+// Date filters read the author date in the commit's own time zone, not git's
+// committer-date --since/--before in UTC.
+func TestListDateFiltersUseAuthorDayInCommitZone(t *testing.T) {
+	dir := initGitRepo(t)
+	commit := func(message, authorDate, committerDate string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, message+".txt"), []byte(message), 0644); err != nil {
+			t.Fatal(err)
+		}
+		gitOutput(t, dir, "add", message+".txt")
+		cmd := exec.Command("git", "-C", dir, "commit", "-q", "-m", message)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_DATE="+authorDate, "GIT_COMMITTER_DATE="+committerDate)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("commit: %s: %v", out, err)
+		}
+	}
+	commit("late-commit", "2026-07-01T12:00:00Z", "2026-07-10T12:00:00Z")
+	commit("east", "2026-07-03T01:00:00+02:00", "2026-07-03T01:00:00+02:00")
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--date", "2026-07-01"}, "late-commit"},
+		{[]string{"--date", "2026-07-10"}, ""},
+		{[]string{"--date", "2026-07-03"}, "east"},
+		{[]string{"--date-range", "2026-07-02..2026-07-04"}, "east"},
+		{[]string{"--since", "2026-07-02T22:30:00Z"}, "east"},
+		{[]string{"--until", "2026-07-02"}, "late-commit"},
+	} {
+		response := runListResponse(t, dir, append(tc.args, "--all")...)
+		var subjects []string
+		for _, c := range response.Commits {
+			subjects = append(subjects, c.Subject)
+		}
+		if got := strings.Join(subjects, ","); got != tc.want || response.Total != len(subjects) {
+			t.Errorf("%v: subjects = %q (total %d), want %q", tc.args, got, response.Total, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		args []string
+		code string
+	}{
+		{[]string{"--date-range", "2026-07-05..2026-07-01"}, "invalid_date_range"},
+		{[]string{"--since", "2 weeks ago"}, "invalid_date_filter"},
+		{[]string{"--since", "2026-07-05", "--until", "2026-07-01"}, "invalid_date_filter"},
+		{[]string{"--author", "["}, "invalid_author_filter"},
+	} {
+		var stdout bytes.Buffer
+		status := Run(append([]string{"list", "--path", dir, "--json"}, tc.args...), &stdout, &bytes.Buffer{})
+		if status != 2 || !strings.Contains(stdout.String(), `"code": "`+tc.code+`"`) {
+			t.Errorf("%v: status %d, output %s; want exit 2 with %s", tc.args, status, stdout.String(), tc.code)
+		}
+	}
+}
+
+// A field an operation does not take is refused instead of ignored.
+func TestPlanRejectsFieldsTheOperationDoesNotTake(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFileDated(t, dir, "a.txt", "a\n", "a", "2024-01-01T00:00:00Z")
+	commitFileDated(t, dir, "b.txt", "b\n", "b", "2024-01-02T00:00:00Z")
+	head := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
+	message := "x"
+	path := writePlan(t, dir, Plan{Version: 1, Ref: "refs/heads/main", ExpectedHead: head, Operations: []PlanOperation{{Op: "drop", Hash: head, Message: &message}}})
+	var stdout bytes.Buffer
+	status := Run([]string{"validate", "--path", dir, "--plan", path, "--json"}, &stdout, &bytes.Buffer{})
+	var response ValidateResponse
+	if err := json.Unmarshal(stdout.Bytes(), &response); err != nil {
+		t.Fatalf("unmarshal: %v: %s", err, stdout.String())
+	}
+	if status != 1 || len(response.Errors) != 1 || response.Errors[0].Code != "unexpected_field" || !strings.Contains(response.Errors[0].Message, `"message"`) {
+		t.Fatalf("status %d, errors %+v; want unexpected_field for message", status, response.Errors)
 	}
 }

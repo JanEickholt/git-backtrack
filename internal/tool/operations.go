@@ -20,6 +20,10 @@ import (
 func resolveOperations(operations []PlanOperation, resolver hashResolver, commits []gitops.CommitInfo, loadStats func([]string) error) ([]gitops.ForgeChange, []PlanOperation, []Warning, []Error) {
 	p := &planResolver{hashes: resolver, commits: commits, loadStats: loadStats, claimed: make(map[string]string)}
 	for _, op := range operations {
+		if field := unexpectedField(op); field != "" {
+			p.fail(Error{Code: "unexpected_field", Message: fmt.Sprintf("%s does not take %q", op.Op, field), Hash: op.Hash})
+			continue
+		}
 		switch strings.ToLower(op.Op) {
 		case "edit":
 			p.edit(op)
@@ -36,6 +40,30 @@ func resolveOperations(operations []PlanOperation, resolver hashResolver, commit
 		}
 	}
 	return p.changes, p.resolved, p.warnings, p.errors
+}
+
+// unexpectedField returns the first field op sets that its operation does not
+// take, going by operationSchemas, or "" when there is none.
+func unexpectedField(op PlanOperation) string {
+	index := slices.IndexFunc(operationSchemas, func(schema OperationSchema) bool { return schema.Op == strings.ToLower(op.Op) })
+	if index < 0 {
+		return ""
+	}
+	schema := operationSchemas[index]
+	for _, field := range []struct {
+		name string
+		set  bool
+	}{
+		{"hash", op.Hash != ""}, {"hashes", op.Hashes != nil}, {"anchor", op.Anchor != ""},
+		{"author_name", op.AuthorName != nil}, {"author_email", op.AuthorEmail != nil}, {"author_date", op.AuthorDate != nil},
+		{"committer_date", op.CommitterDate != nil}, {"message", op.Message != nil}, {"adjustment", op.Adjustment != nil},
+		{"days", op.Days != nil}, {"per_day_hours", op.PerDayHours != nil}, {"total_hours", op.TotalHours != nil}, {"start_date", op.StartDate != nil},
+	} {
+		if field.set && !slices.Contains(schema.Required, field.name) && !slices.Contains(schema.Optional, field.name) {
+			return field.name
+		}
+	}
+	return ""
 }
 
 // planResolver collects what resolveOperations returns, one operation at a
@@ -100,6 +128,11 @@ func (p *planResolver) edit(op PlanOperation) {
 		p.fail(*err)
 		return
 	}
+	if change.HasChanges() {
+		if empty := p.dropUnchangedFields(&change); empty != nil {
+			warning = empty
+		}
+	}
 	if warning != nil {
 		p.warnings = append(p.warnings, *warning)
 	}
@@ -107,6 +140,30 @@ func (p *planResolver) edit(op PlanOperation) {
 		p.changes = append(p.changes, change)
 	}
 	p.resolved = append(p.resolved, resolvedEditOperation(hash, op))
+}
+
+// dropUnchangedFields removes the fields of an edit that equal the commit's
+// current values, so they neither count as changes nor reset its committer
+// date, and warns with empty_edit when nothing is left.
+func (p *planResolver) dropUnchangedFields(change *gitops.ForgeChange) *Warning {
+	index := slices.IndexFunc(p.commits, func(commit gitops.CommitInfo) bool { return commit.Hash == change.OriginalHash })
+	if index < 0 {
+		return nil
+	}
+	original := p.commits[index]
+	if change.NewAuthor != nil && change.NewAuthor.Name == original.AuthorName && change.NewAuthor.Email == original.AuthorEmail {
+		change.NewAuthor = nil
+	}
+	if change.NewDate != nil && change.NewDate.Equal(original.AuthorDate) && change.NewDate.Format("-0700") == original.AuthorDate.Format("-0700") {
+		change.NewDate = nil
+	}
+	if change.NewMessage != "" && strings.TrimRight(change.NewMessage, "\n") == original.Message {
+		change.NewMessage = ""
+	}
+	if change.HasChanges() {
+		return nil
+	}
+	return &Warning{Code: "empty_edit", Message: "edit operation does not change anything: every field it sets already has that value", Hash: strings.ToLower(change.OriginalHash.String())}
 }
 
 func (p *planResolver) drop(op PlanOperation) {

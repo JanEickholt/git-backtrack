@@ -98,6 +98,12 @@ func runList(args []string, stdout io.Writer, stderr io.Writer) int {
 		writeJSON(stdout, failureResponse{Errors: []Error{errorObject("open_repository_failed", err.Error())}}, *compact)
 		return 1
 	}
+	if filter.Author != "" {
+		if err := repo.CheckAuthorPattern(filter.Author); err != nil {
+			writeJSON(stdout, failureResponse{Errors: []Error{errorObject("invalid_author_filter", fmt.Sprintf("invalid author pattern %q: %v", filter.Author, err))}}, *compact)
+			return 2
+		}
+	}
 	ref, refHash, branch, err := resolveRef(repo, *refArg)
 	if err != nil {
 		writeJSON(stdout, failureResponse{Errors: []Error{errorObject("resolve_ref_failed", err.Error())}}, *compact)
@@ -151,72 +157,69 @@ type listFilterError struct {
 }
 
 func buildListFilter(date string, dateRange string, since string, until string, author string, email string) (gitops.LogFilter, *listFilterError) {
+	date, dateRange, since, until = strings.TrimSpace(date), strings.TrimSpace(dateRange), strings.TrimSpace(since), strings.TrimSpace(until)
 	filter := gitops.LogFilter{Author: strings.TrimSpace(author), Email: strings.TrimSpace(email)}
 	if _, err := filter.EmailPattern(); err != nil {
 		return filter, &listFilterError{code: "invalid_email_filter", message: err.Error()}
 	}
-	if strings.TrimSpace(date) != "" && strings.TrimSpace(dateRange) != "" {
+	switch {
+	case date != "" && dateRange != "":
 		return filter, &listFilterError{code: "invalid_date_filter", message: "--date and --date-range cannot be combined"}
-	}
-	if strings.TrimSpace(date) != "" && (strings.TrimSpace(since) != "" || strings.TrimSpace(until) != "") {
+	case date != "" && (since != "" || until != ""):
 		return filter, &listFilterError{code: "invalid_date_filter", message: "--date cannot be combined with --since/--after/--until/--before"}
-	}
-	if strings.TrimSpace(dateRange) != "" && (strings.TrimSpace(since) != "" || strings.TrimSpace(until) != "") {
+	case dateRange != "" && (since != "" || until != ""):
 		return filter, &listFilterError{code: "invalid_date_filter", message: "--date-range cannot be combined with --since/--after/--until/--before"}
 	}
 
-	if strings.TrimSpace(date) != "" {
-		start, end, err := dayRange(strings.TrimSpace(date))
-		if err != nil {
-			return filter, &listFilterError{code: "invalid_date", message: err.Error()}
+	switch {
+	case date != "":
+		if !isDay(date) {
+			return filter, &listFilterError{code: "invalid_date", message: fmt.Sprintf("date %q must use YYYY-MM-DD", date)}
 		}
-		filter.Since = start
-		filter.Before = end
-		return filter, nil
-	}
-	if strings.TrimSpace(dateRange) != "" {
-		start, end, err := parseDateRange(strings.TrimSpace(dateRange))
-		if err != nil {
-			return filter, &listFilterError{code: "invalid_date_range", message: err.Error()}
+		filter.FromDay, filter.ToDay = date, date
+	case dateRange != "":
+		from, to, ok := strings.Cut(dateRange, "..")
+		from, to = strings.TrimSpace(from), strings.TrimSpace(to)
+		if !ok || !isDay(from) || !isDay(to) {
+			return filter, &listFilterError{code: "invalid_date_range", message: fmt.Sprintf("date range %q must use YYYY-MM-DD..YYYY-MM-DD", dateRange)}
 		}
-		filter.Since = start
-		filter.Before = end
-		return filter, nil
+		if from > to {
+			return filter, &listFilterError{code: "invalid_date_range", message: fmt.Sprintf("date range %q ends before it starts", dateRange)}
+		}
+		filter.FromDay, filter.ToDay = from, to
+	default:
+		var err error
+		if filter.FromDay, filter.After, err = dateBound(since); err != nil {
+			return filter, &listFilterError{code: "invalid_date_filter", message: "--since: " + err.Error()}
+		}
+		if filter.ToDay, filter.Before, err = dateBound(until); err != nil {
+			return filter, &listFilterError{code: "invalid_date_filter", message: "--until: " + err.Error()}
+		}
+		if filter.FromDay != "" && filter.ToDay != "" && filter.FromDay > filter.ToDay || !filter.After.IsZero() && !filter.Before.IsZero() && filter.After.After(filter.Before) {
+			return filter, &listFilterError{code: "invalid_date_filter", message: "--since is after --until"}
+		}
 	}
-	filter.Since = strings.TrimSpace(since)
-	filter.Before = normalizeUntil(strings.TrimSpace(until))
 	return filter, nil
 }
 
-func dayRange(value string) (string, string, error) {
-	day, err := time.Parse("2006-01-02", value)
-	if err != nil {
-		return "", "", fmt.Errorf("date %q must use YYYY-MM-DD", value)
-	}
-	return day.Format(time.RFC3339), day.AddDate(0, 0, 1).Format(time.RFC3339), nil
+func isDay(value string) bool {
+	_, err := time.Parse("2006-01-02", value)
+	return err == nil
 }
 
-func parseDateRange(value string) (string, string, error) {
-	parts := strings.Split(value, "..")
-	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
-		return "", "", fmt.Errorf("date range %q must use YYYY-MM-DD..YYYY-MM-DD", value)
+// dateBound reads a --since or --until value: a calendar day, compared with
+// each commit's own local day, or an RFC3339 instant.
+func dateBound(value string) (day string, instant time.Time, err error) {
+	switch {
+	case value == "":
+		return "", time.Time{}, nil
+	case isDay(value):
+		return value, time.Time{}, nil
 	}
-	start, _, err := dayRange(strings.TrimSpace(parts[0]))
-	if err != nil {
-		return "", "", err
+	if instant, err = time.Parse(time.RFC3339, value); err != nil {
+		return "", time.Time{}, fmt.Errorf("%q must be YYYY-MM-DD or an RFC3339 date and time", value)
 	}
-	_, end, err := dayRange(strings.TrimSpace(parts[1]))
-	if err != nil {
-		return "", "", err
-	}
-	return start, end, nil
-}
-
-func normalizeUntil(value string) string {
-	if _, end, err := dayRange(value); err == nil {
-		return end
-	}
-	return value
+	return "", instant, nil
 }
 
 // resolveRef resolves --ref or a plan's ref like git does (see

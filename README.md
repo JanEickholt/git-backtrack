@@ -132,6 +132,8 @@ git-backtrack list --path . --json --all               # or --limit 0
 git-backtrack list --path . --json --ref v1.2          # a tag, remote branch, hash or HEAD~3 works too
 ```
 
+Date filters read the author date, the one every response shows and plans edit. `--date`, `--date-range` and day values of `--since`/`--until` (inclusive) compare the commit's calendar day in its own time zone; `--since`/`--until` also take RFC3339 instants. A reversed range is refused (`invalid_date_range`, `invalid_date_filter`), and so is an `--author` pattern git cannot compile (`invalid_author_filter`), with exit status 2.
+
 `--ref` (default `HEAD`) takes what git takes; annotated tags are peeled to their commit, and a local branch wins over a tag of the same name. `ref` in the response is the full ref name, or the commit hash for a revision such as `HEAD~3`.
 
 `--author` is a git regular expression matched against the author's `Name <email>`; `--email` (alias `--mail`) is a case-insensitive regular expression matched against the author email alone. Given together, a commit must match both. `--fields` projects each commit onto the named keys (`hash`, `short_hash`, `parents`, `author_name`, `author_email`, `author_date`, `subject`, `message`, `additions`, `deletions`).
@@ -155,7 +157,7 @@ A plan names a local branch (`ref`) and its current tip (`expected_head`), so st
 }
 ```
 
-Hashes may be full 40-character hashes or unambiguous hex prefixes of at least 7 characters, and must be reachable from `ref`. Each commit may appear in only one operation.
+Hashes may be full 40-character hashes or unambiguous hex prefixes of at least 7 characters, and must be reachable from `ref`. Each commit may appear in only one operation, and an operation may only carry the fields its schema in `help --json` (`operation_schemas`) lists; any other field is refused with `unexpected_field`.
 
 - `edit` changes any of `author_name` + `author_email` (always together), `author_date`, `committer_date` (RFC3339) and `message`. Identities must be non-empty and free of `<`, `>`, line breaks and NUL bytes (`invalid_author_identity`); surrounding whitespace is dropped. The committer name and email follow the new author only when the commit was committed by its author; a commit someone else committed (a maintainer, a forge's web UI) keeps its committer. A replacement message is stored as given, with a trailing newline added; a blank message or one with a NUL byte is refused (`invalid_message`). Changing the identity or message of a commit stored in a legacy encoding (an `encoding` header such as ISO-8859-1) converts all of its text to UTF-8, as `git rebase` does; an encoding git-backtrack cannot convert is refused (`unsupported_encoding`).
 - `drop` removes a commit and replays every descendant without its change, merges included: a merge keeps its shape and its original conflict resolution, and only what changed underneath each side is carried in. Dropping the root makes its child the new root. Dropping a merge commit removes everything it merged in from the branch (the merged branch itself is untouched). A merge left with nothing to merge (one parent already contains the other) disappears.
@@ -163,7 +165,7 @@ Hashes may be full 40-character hashes or unambiguous hex prefixes of at least 7
 - `smart_adjust` shifts author dates like the TUI smart adjust. Provide at least two commits in newest-first order and an `adjustment` such as `+10h`, `-30m`, `1d`, or `1h +30m`. The newest selected commit receives the full adjustment, the oldest stays fixed, and commits in between are weighted by size and subject type.
 - `distribute` spreads the selected commits over business days: `total_hours` of effort is split by commit weight and filled into working windows of `per_day_hours` (default 8) over `days` days from `start_date` (default: the oldest selected commit's day), skipping weekends. Windows start at 09:00, or early enough to end by midnight when `per_day_hours` exceeds 15, and dates are placed in the time zone (UTC offset) of the oldest selected commit. It fails with `schedule_capacity_exceeded` when `total_hours` exceeds `days × per_day_hours`.
 
-`validate` replays the whole plan in memory without writing commits or moving refs, so replay conflicts (`replay_conflict`, naming the commit and files), invalid folds and refused branches are reported before `apply`. It may leave unreferenced tree objects behind, which `git gc` prunes. Rewriting is refused for a detached HEAD (`detached_head`), a branch checked out in another worktree (`branch_checked_out_elsewhere`), a branch with a merge, cherry-pick, revert, rebase or bisect in progress in any worktree (`operation_in_progress`), and changes to the boundary commits of a shallow clone, whose parents are missing (`shallow_boundary`; deepen the clone with `git fetch --deepen=<n>` first). Dates before 1970 cannot be stored in a commit (`invalid_author_date`, `invalid_committer_date`).
+`validate` replays the whole plan in memory without writing commits or moving refs, so replay conflicts (`replay_conflict`, naming the commit and files), invalid folds and refused branches are reported before `apply`. It may leave unreferenced tree objects behind, which `git gc` prunes. Rewriting is refused for a plan whose `ref` is `HEAD` while HEAD is detached (`detached_head`; a plan naming a branch works then), a branch checked out in another worktree (`branch_checked_out_elsewhere`), a branch with a merge, cherry-pick, revert, rebase or bisect in progress in any worktree (`operation_in_progress`), and changes to the boundary commits of a shallow clone, whose parents are missing (`shallow_boundary`; deepen the clone with `git fetch --deepen=<n>` first). Dates before 1970 cannot be stored in a commit (`invalid_author_date`, `invalid_committer_date`).
 
 ### Warnings
 
@@ -177,7 +179,7 @@ Hashes may be full 40-character hashes or unambiguous hex prefixes of at least 7
 - `signature_removed` — a rewritten commit is signed, but signing is off (`commit.gpgsign`) and its author has no per-email key, so its rewrite will be unsigned.
 - `tag_not_moved` — a tag points at a rewritten commit; tags never move, so it keeps the old history reachable.
 - `branch_not_moved` — another branch's tip is rewritten but it stays on the old history (checked out in another worktree, or all its commits were dropped).
-- `unsigned_commit` (apply with `--allow-unsigned`) — a rewritten commit was left unsigned because no key exists for its author.
+- `unsigned_commit` (apply with `--allow-unsigned`) — the rewrite of this commit was left unsigned because no key exists for its author. Like every warning, it names the original commit.
 - `branch_not_restored` (restore) — a branch of the backup was left alone; the message says why.
 
 ### Backups and restore
@@ -194,12 +196,21 @@ Every `apply` that moves a ref records a backup in the same atomic transaction: 
 }
 ```
 
-`restore` (requires `--yes`) sets the branches of a backup back to their old tips in one transaction. Without `--backup` it picks the latest `rewrite` backup; `--backup` accepts a bare name, the full prefix ref, or a ref with branch suffix. It only resets a branch that still points where the rewrite left it; a branch that got new commits, was reset or was deleted after the backup is skipped with `branch_not_restored` unless `--force` is given. Before moving anything, restore saves the branches it moves as a `restore` backup and reports it as `undo_backup_ref`; restoring that backup undoes the restore. When no branch could be restored, it fails with `nothing_restored`. Pass `--ref main` to check out a branch afterwards.
+`restore` (requires `--yes`) sets the branches of a backup back to their old tips in one transaction. Without `--backup` it picks the latest `rewrite` backup; `--backup` accepts a bare name, the full prefix ref, or a ref with branch suffix. It only resets a branch that still points where the rewrite left it; a branch that got new commits, was reset or was deleted after the backup is skipped with `branch_not_restored` unless `--force` is given. Before moving anything, restore saves the branches it moves as a `restore` backup and reports it as `undo_backup_ref`; restoring that backup undoes the restore. A branch with a merge, rebase or bisect in progress is skipped even with `--force`, since moving it would break that operation. When no branch could be restored, it fails with `nothing_restored`. Pass `--ref main` to check out a branch afterwards.
 
 ```sh
 git-backtrack restore --path . --json --yes --backup 20260701-120000 --ref main
 git-backtrack restore --path . --json --yes --force    # also reset branches that moved since
 ```
+
+Backups keep the old history, dropped commits included, reachable until they are deleted; there is no command for that yet. To remove one, for example after dropping a commit that leaked a secret, delete its refs and let git prune the objects:
+
+```sh
+git for-each-ref --format='delete %(refname)' refs/backtrack-backup/20260701-120000/ refs/backtrack-rewritten/20260701-120000/ | git update-ref --stdin
+git reflog expire --expire=now --all && git gc --prune=now
+```
+
+Commits already pushed stay on the remote, and `git push --mirror` would publish the backup refs.
 
 Backups made by earlier versions hold every local branch and no new tips; restoring one resets every branch it holds, as before.
 
