@@ -83,23 +83,53 @@ func TestApplyChangesDropConflictLeavesBranchUnchanged(t *testing.T) {
 	}
 }
 
-func TestApplyChangesDropRejectsRootCommit(t *testing.T) {
+func TestApplyChangesDropsRootCommit(t *testing.T) {
 	dir := initGitRepo(t)
-	commitFile(t, dir, "base.txt", "base\n", "base")
+	commitFile(t, dir, "root.txt", "root\n", "root")
+	rootHash := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
+	commitFile(t, dir, "second.txt", "second\n", "second")
+
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	result, err := NewHistoryRewriter(repo).ApplyChanges([]ForgeChange{{
+		OriginalHash: plumbing.NewHash(rootHash),
+		Operation:    ForgeDrop,
+	}})
+	if err != nil {
+		t.Fatalf("apply changes: %v", err)
+	}
+	if got := strings.TrimSpace(gitOutput(t, dir, "log", "--format=%s")); got != "second" {
+		t.Fatalf("log = %q, want only the second commit", got)
+	}
+	if parents := strings.TrimSpace(gitOutput(t, dir, "log", "-1", "--format=%P")); parents != "" {
+		t.Fatalf("new root has parents %q", parents)
+	}
+	if files := strings.TrimSpace(gitOutput(t, dir, "ls-tree", "--name-only", "HEAD")); files != "second.txt" {
+		t.Fatalf("tree = %q, want only second.txt", files)
+	}
+	if got, ok := result.ChangedRefs[plumbing.NewHash(rootHash)]; !ok || !got.IsZero() {
+		t.Fatalf("dropped root maps to %v (present %v), want zero hash", got, ok)
+	}
+}
+
+func TestApplyChangesRefusesToDropEveryCommit(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "root.txt", "root\n", "root")
 	rootHash := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
 
 	repo, err := Open(dir)
 	if err != nil {
 		t.Fatalf("open repo: %v", err)
 	}
-	rewriter := NewHistoryRewriter(repo)
-
-	_, err = rewriter.ApplyChanges([]ForgeChange{{
-		OriginalHash: plumbing.NewHash(rootHash),
-		Operation:    ForgeDrop,
-	}})
-	if err == nil || !strings.Contains(err.Error(), "root commit") {
-		t.Fatalf("expected root commit error, got %v", err)
+	_, err = NewHistoryRewriter(repo).ApplyChanges([]ForgeChange{{OriginalHash: plumbing.NewHash(rootHash), Operation: ForgeDrop}})
+	var planErrs PlanErrors
+	if !errors.As(err, &planErrs) || planErrs[0].Code != "empty_history" {
+		t.Fatalf("expected empty_history plan error, got %v", err)
+	}
+	if head := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD")); head != rootHash {
+		t.Fatalf("HEAD moved to %s", head)
 	}
 }
 

@@ -15,7 +15,8 @@ func TestHelpDocumentsAllEmittedCodes(t *testing.T) {
 		documented[code] = true
 	}
 	pattern := regexp.MustCompile(`(?:errorObject\(|Code:\s*|code:\s*|code\s*=\s*)"([a-z]+(?:_[a-z]+)+)"`)
-	for _, file := range []string{"tool.go", "list_fields.go", "plan_dates.go"} {
+	// Engine refusals pass through unchanged, so their codes count too.
+	for _, file := range []string{"tool.go", "list_fields.go", "plan_dates.go", "../gitops/engine.go"} {
 		src, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatalf("read %s: %v", file, err)

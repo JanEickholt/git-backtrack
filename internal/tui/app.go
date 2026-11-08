@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"time"
 
@@ -81,6 +83,10 @@ type Model struct {
 	authEmails []string
 	authEmail  int
 
+	// plan is the rewrite computed when the confirm screen opens; planErr
+	// explains why the queued changes cannot be applied.
+	plan    *gitops.RewritePlan
+	planErr error
 	result  *gitops.RewriteResult
 	err     error
 	list    list.Model
@@ -445,6 +451,7 @@ func (m Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if idx >= 0 && idx < len(m.commits) {
 			hash := m.commits[idx].Hash.String()
 			m.applyWithUndo(func() {
+				m.dissolveFolds([]string{hash})
 				m.removeChange(hash)
 			})
 		}
@@ -476,6 +483,9 @@ func (m Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(m.editQueue) == 0 {
 			return m, nil
 		}
+		// Replay everything up front so conflicts and refused changes show
+		// on the confirm screen instead of after confirming.
+		m.plan, m.planErr = gitops.NewHistoryRewriter(m.repo).Plan(m.editQueue)
 		m.state = ViewConfirm
 		return m, nil
 
@@ -723,6 +733,9 @@ func (m Model) handleEditKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		before := cloneForgeChanges(m.editQueue)
 		change := m.buildForgeChange()
 		hashStr := change.OriginalHash.String()
+		// The edit replaces whatever was queued for this commit; a fold must
+		// not keep a member that no longer folds.
+		m.dissolveFolds([]string{hashStr})
 
 		if change.HasChanges() {
 			if m.editMap == nil {
@@ -1435,6 +1448,9 @@ func (m Model) applyBatchChanges() (tea.Model, tea.Cmd) {
 				continue
 			}
 			existingChange := m.editMap[hashStr]
+			if existingChange != nil && existingChange.Operation != gitops.ForgeEdit {
+				continue
+			}
 			var change gitops.ForgeChange
 			if existingChange != nil {
 				change = *existingChange
@@ -1486,6 +1502,9 @@ func (m Model) applyBatchChanges() (tea.Model, tea.Cmd) {
 				continue
 			}
 			existingChange := m.editMap[hashStr]
+			if existingChange != nil && existingChange.Operation != gitops.ForgeEdit {
+				continue
+			}
 			var change gitops.ForgeChange
 			if existingChange != nil {
 				change = *existingChange
@@ -1574,21 +1593,16 @@ func (m Model) handleConfirmKey(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case key.Matches(msg, m.keys.Confirm):
-			rewriter := gitops.NewHistoryRewriter(m.repo)
-
-			backupRef, err := rewriter.CreateFullBackup()
-			if err != nil {
-				m.err = fmt.Errorf("failed to create backup: %w", err)
-				m.state = ViewResult
+			if m.planErr != nil || m.plan == nil {
 				return m, nil
 			}
-
-			result, err := rewriter.ApplyChanges(m.editQueue)
+			// Apply creates the backup itself, right before refs move.
+			result, err := gitops.NewHistoryRewriter(m.repo).Apply(m.plan)
+			m.plan = nil
 			if err != nil {
 				m.err = err
 			} else {
 				m.result = result
-				m.result.BackupRef = backupRef
 				m.pushAccounts, _ = m.repo.ListPushAccounts()
 				m.pushIndex = 0
 				m.pushStatus = ""
@@ -2342,6 +2356,24 @@ func (m Model) renderConfirmView() string {
 		itemIndex++
 	}
 
+	if m.planErr != nil {
+		b.WriteString(errorStyle.Render("These changes cannot be applied:"))
+		b.WriteString("\n")
+		for _, line := range planErrorLines(m.planErr) {
+			b.WriteString("  " + line + "\n")
+		}
+		b.WriteString("\n")
+		b.WriteString(renderFooter([]footerAction{{key: "esc", label: "back"}}, m.width))
+		return b.String()
+	}
+	if m.plan != nil {
+		b.WriteString(fmt.Sprintf("%d commits get new hashes (including replayed descendants).\n", m.plan.Rewritten()))
+		for _, line := range planWarningLines(m.plan) {
+			b.WriteString(statusStyle.Render("  ! "+line) + "\n")
+		}
+		b.WriteString("\n")
+	}
+
 	b.WriteString(errorStyle.Render("This will rewrite git history!"))
 	b.WriteString("\n\n")
 	b.WriteString(renderFooter([]footerAction{
@@ -2350,6 +2382,36 @@ func (m Model) renderConfirmView() string {
 	}, m.width))
 
 	return b.String()
+}
+
+func planErrorLines(err error) []string {
+	var planErrs gitops.PlanErrors
+	if errors.As(err, &planErrs) {
+		lines := make([]string, len(planErrs))
+		for i, planErr := range planErrs {
+			lines[i] = planErr.Error()
+		}
+		return lines
+	}
+	return []string{err.Error()}
+}
+
+func planWarningLines(plan *gitops.RewritePlan) []string {
+	var lines []string
+	for hash, merged := range plan.DroppedMerges {
+		lines = append(lines, fmt.Sprintf("dropping merge %s also removes the %d commit(s) it merged in", hash.String()[:7], merged))
+	}
+	for _, hash := range plan.EmptiedMerges {
+		lines = append(lines, fmt.Sprintf("merge %s disappears: everything it merged in is dropped", hash.String()[:7]))
+	}
+	for tag := range plan.TagsOnRewritten {
+		lines = append(lines, fmt.Sprintf("%s stays on the old history (tags never move)", strings.TrimPrefix(tag, "refs/tags/")))
+	}
+	for _, skipped := range plan.SkippedRefs {
+		lines = append(lines, fmt.Sprintf("%s stays on the old history: %s", strings.TrimPrefix(skipped.Ref, "refs/heads/"), skipped.Reason))
+	}
+	sort.Strings(lines)
+	return lines
 }
 
 func (m Model) renderResultView() string {
@@ -2369,6 +2431,9 @@ func (m Model) renderResultView() string {
 		b.WriteString(fmt.Sprintf("Rewrote %d commits\n", len(m.result.ChangedRefs)))
 		if m.result.BackupRef != "" {
 			b.WriteString(fmt.Sprintf("Backup: %s\n", m.result.BackupRef))
+		}
+		for _, skipped := range m.result.SkippedRefs {
+			b.WriteString(fmt.Sprintf("Left on the old history: %s (%s)\n", skipped.Ref, skipped.Reason))
 		}
 	}
 	if len(m.pushAccounts) > 0 {

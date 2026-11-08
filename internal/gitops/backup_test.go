@@ -41,8 +41,8 @@ func TestCreateFullBackupIsUniqueAndRestoreMatchesExactPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("restore: %v", err)
 	}
-	if len(restored) != 1 || restored[0] != "refs/heads/main" {
-		t.Fatalf("restored = %v, want only refs/heads/main", restored)
+	if len(restored.Restored) != 1 || restored.Restored[0] != "refs/heads/main" {
+		t.Fatalf("restored = %v, want only refs/heads/main", restored.Restored)
 	}
 	if got := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "refs/heads/main")); got != first {
 		t.Fatalf("main = %s after restore, want %s", got, first)

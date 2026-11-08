@@ -105,6 +105,7 @@ type ApplyResponse struct {
 	Summary     *PlanSummary      `json:"summary,omitempty"`
 	BackupRef   string            `json:"backup_ref,omitempty"`
 	ChangedRefs map[string]string `json:"changed_refs,omitempty"`
+	UpdatedRefs []string          `json:"updated_refs,omitempty"`
 	Warnings    []Warning         `json:"warnings,omitempty"`
 	Errors      []Error           `json:"errors,omitempty"`
 }
@@ -174,17 +175,16 @@ type OperationSchema struct {
 }
 
 type validationResult struct {
-	plan       Plan
-	ref        string
-	head       string
-	commits    []gitops.CommitInfo
-	resolved   []PlanOperation
-	changes    []gitops.ForgeChange
-	summary    *PlanSummary
-	warnings   []Warning
-	errors     []Error
-	hasReplay  bool
-	firstIndex int
+	plan     Plan
+	ref      string
+	head     string
+	commits  []gitops.CommitInfo
+	resolved []PlanOperation
+	changes  []gitops.ForgeChange
+	rewrite  *gitops.RewritePlan
+	summary  *PlanSummary
+	warnings []Warning
+	errors   []Error
 }
 
 func IsCommand(name string) bool {
@@ -502,39 +502,42 @@ func runApply(args []string, stdout io.Writer, stderr io.Writer) int {
 		writeJSON(stdout, ApplyResponse{OK: false, Errors: []Error{errorObject("open_repository_failed", err.Error())}}, *compact)
 		return 1
 	}
-	if err := ensureRefCheckedOut(repo, result.ref, result.head); err != nil {
-		writeJSON(stdout, ApplyResponse{OK: false, Ref: result.ref, Head: result.head, Warnings: result.warnings, Errors: []Error{errorObject("ref_not_checked_out", err.Error())}}, *compact)
-		return 1
-	}
-
 	rewriter := gitops.NewHistoryRewriter(repo)
 	rewriter.AllowUnsigned = *allowUnsigned
-	backupRef, err := rewriter.CreateFullBackup()
+	rewriteResult, err := rewriter.Apply(result.rewrite)
 	if err != nil {
-		writeJSON(stdout, ApplyResponse{OK: false, Ref: result.ref, Head: result.head, Warnings: result.warnings, Errors: []Error{errorObject("backup_failed", err.Error())}}, *compact)
-		return 1
-	}
-	rewriteResult, err := rewriter.ApplyChanges(result.changes)
-	if err != nil {
-		code := "apply_failed"
-		var sigErr *gitops.SigningError
-		if errors.As(err, &sigErr) {
-			code = "signing_failed"
-		}
-		writeJSON(stdout, ApplyResponse{OK: false, Ref: result.ref, Head: result.head, BackupRef: backupRef, Warnings: result.warnings, Errors: []Error{errorObject(code, err.Error())}}, *compact)
+		writeJSON(stdout, ApplyResponse{OK: false, Ref: result.ref, Head: result.head, Warnings: result.warnings, Errors: []Error{applyError(err)}}, *compact)
 		return 1
 	}
 
 	newHead := result.head
-	if current, err := repo.GetHead(); err == nil {
-		newHead = strings.ToLower(current.Hash().String())
+	if !rewriteResult.NewHead.IsZero() {
+		newHead = strings.ToLower(rewriteResult.NewHead.String())
 	}
 	warnings := result.warnings
 	for _, hash := range rewriteResult.Unsigned {
 		warnings = append(warnings, Warning{Code: "unsigned_commit", Message: "commit.gpgsign is on but no key exists for this author; commit left unsigned (--allow-unsigned)", Hash: strings.ToLower(hash.String())})
 	}
-	writeJSON(stdout, ApplyResponse{OK: true, Ref: result.ref, Head: result.head, NewHead: newHead, Summary: result.summary, BackupRef: backupRef, ChangedRefs: changedRefsJSON(rewriteResult.ChangedRefs), Warnings: warnings}, *compact)
+	writeJSON(stdout, ApplyResponse{OK: true, Ref: result.ref, Head: result.head, NewHead: newHead, Summary: result.summary, BackupRef: rewriteResult.BackupRef, ChangedRefs: changedRefsJSON(rewriteResult.ChangedRefs), UpdatedRefs: rewriteResult.UpdatedRefs, Warnings: warnings}, *compact)
 	return 0
+}
+
+// applyError classifies a failed apply. Conflicts and refusals already
+// surfaced during validation; what is left is signing or I/O.
+func applyError(err error) Error {
+	var sigErr *gitops.SigningError
+	if errors.As(err, &sigErr) {
+		return errorObject("signing_failed", err.Error())
+	}
+	return errorObject("apply_failed", err.Error())
+}
+
+func planErrorObject(err *gitops.PlanError) Error {
+	out := Error{Code: err.Code, Message: err.Message}
+	if !err.Hash.IsZero() {
+		out.Hash = strings.ToLower(err.Hash.String())
+	}
+	return out
 }
 
 func runBackups(args []string, stdout io.Writer, stderr io.Writer) int {
@@ -601,20 +604,21 @@ func runRestore(args []string, stdout io.Writer, stderr io.Writer) int {
 		}
 	}
 
-	restoredRefs, err := rewriter.RestoreFromBackup(backupPrefix)
+	restored, err := rewriter.RestoreFromBackup(backupPrefix)
 	if err != nil {
 		writeJSON(stdout, RestoreResponse{OK: false, BackupRef: backupPrefix, Errors: []Error{errorObject("restore_failed", err.Error())}}, *compact)
 		return 1
 	}
+	warnings := skippedRefWarnings(restored.Skipped)
 
 	if *refArg != "" {
 		if err := repo.SwitchBranch(*refArg); err != nil {
-			writeJSON(stdout, RestoreResponse{OK: false, BackupRef: backupPrefix, RestoredRefs: restoredRefs, Errors: []Error{errorObject("ref_not_checked_out", err.Error())}}, *compact)
+			writeJSON(stdout, RestoreResponse{OK: false, BackupRef: backupPrefix, RestoredRefs: restored.Restored, Warnings: warnings, Errors: []Error{errorObject("ref_not_checked_out", err.Error())}}, *compact)
 			return 1
 		}
 	}
 
-	writeJSON(stdout, RestoreResponse{OK: true, BackupRef: backupPrefix, RestoredRefs: restoredRefs}, *compact)
+	writeJSON(stdout, RestoreResponse{OK: true, BackupRef: backupPrefix, RestoredRefs: restored.Restored, Warnings: warnings}, *compact)
 	return 0
 }
 
@@ -637,8 +641,8 @@ func toolHelp() HelpResponse {
 		Commands: []CommandHelp{
 			{Name: "help", Usage: "git-backtrack help --json", Description: "Print this machine-readable tool contract.", Flags: []string{"--json", "--compact"}},
 			{Name: "list", Usage: "git-backtrack list --path . --json [--ref main] [--limit N] [--offset N] [--date YYYY-MM-DD] [--date-range YYYY-MM-DD..YYYY-MM-DD] [--author PATTERN] [--email PATTERN] [--stats] [--fields hash,author_date,...] [--all]", Description: "List commits reachable from a ref and return current head metadata. Only commits reachable from the ref you name are returned; backup refs appear only when explicitly named via --ref. Defaults to the 5 newest commits; pass --offset to skip newer ones, date/author filters to narrow results, --stats for additions/deletions, --fields to project only the keys you need (smaller responses), or --all / --limit 0 for every reachable commit.", Flags: []string{"--path <repo>", "--ref <ref-or-branch>", "--limit <n>", "--offset <n>", "--date <yyyy-mm-dd>", "--date-range <yyyy-mm-dd..yyyy-mm-dd>", "--since <date>", "--after <date>", "--until <date>", "--before <date>", "--author <pattern>", "--email <pattern>", "--mail <pattern>", "--stats", "--fields <name,name>", "--all", "--json", "--compact"}},
-			{Name: "validate", Usage: "git-backtrack validate --path . --plan plan.json --json", Description: "Validate a rewrite plan and return normalized resolved operations.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact"}},
-			{Name: "apply", Usage: "git-backtrack apply --path . --plan plan.json --json --yes [--allow-unsigned]", Description: "Validate then apply a rewrite plan. Requires --yes and creates a backup for real rewrites. Rewritten commits are signed per git config (commit.gpgsign, user.signingkey, gpg.format) or per-email keys from `git-backtrack auth set`; if a required signature cannot be made, apply fails with signing_failed and no ref moves. --allow-unsigned instead leaves commits whose author has no key unsigned and reports them as unsigned_commit warnings.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact", "--yes", "--allow-unsigned"}},
+			{Name: "validate", Usage: "git-backtrack validate --path . --plan plan.json --json", Description: "Validate a rewrite plan and return normalized resolved operations. The whole rewrite is replayed in memory (no commit is written, no ref moves), so replay conflicts and structural problems are reported here; this may leave unreferenced tree objects that git gc prunes.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact"}},
+			{Name: "apply", Usage: "git-backtrack apply --path . --plan plan.json --json --yes [--allow-unsigned]", Description: "Validate then apply a rewrite plan to the plan's local branch (it does not have to be checked out; if it is, the index and working tree follow). Requires --yes and creates a backup for real rewrites. Other local branches whose tip is a rewritten commit move along. Rewritten commits are signed per git config (commit.gpgsign, user.signingkey, gpg.format) or per-email keys from `git-backtrack auth set`; if a required signature cannot be made, apply fails with signing_failed and no ref moves. --allow-unsigned instead leaves commits whose author has no key unsigned and reports them as unsigned_commit warnings.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact", "--yes", "--allow-unsigned"}},
 			{Name: "backups", Usage: "git-backtrack backups --path . --json", Description: "List all backtrack backup refs in the repository.", Flags: []string{"--path <repo>", "--json", "--compact"}},
 			{Name: "restore", Usage: "git-backtrack restore --path . --json --yes [--backup <name-or-ref>] [--ref <branch>]", Description: "Restore branch refs from a backup. Requires --yes. Defaults to the latest backup when --backup is omitted.", Flags: []string{"--path <repo>", "--json", "--compact", "--yes", "--backup <name-or-ref>", "--ref <branch>"}},
 		},
@@ -649,14 +653,14 @@ func toolHelp() HelpResponse {
 		},
 		PlanSchema: PlanSchema{
 			Version:      "integer, required, must be 1",
-			Ref:          "string, required, e.g. refs/heads/main or main",
+			Ref:          "string, required, a local branch, e.g. refs/heads/main or main",
 			ExpectedHead: "string, required, full 40-character head hash from list output",
 			Operations:   "array, required, contains edit/drop/fold operations",
 		},
 		OperationSchemas: []OperationSchema{
 			{Op: "edit", Required: []string{"op", "hash"}, Optional: []string{"author_name", "author_email", "author_date", "committer_date", "message"}, Description: "Edit metadata/message for one commit. author_name and author_email must be supplied together. Dates must be RFC3339. When author_date changes without committer_date, the committer date is set to author date plus a deterministic 60-150s offset derived from the original hash; an explicit committer_date overrides that."},
-			{Op: "drop", Required: []string{"op", "hash"}, Description: "Drop one commit during replay."},
-			{Op: "fold", Required: []string{"op", "hashes", "anchor"}, Description: "Fold multiple commits into one. hashes must contain at least two commits; anchor must be one of hashes and provides message/date metadata."},
+			{Op: "drop", Required: []string{"op", "hash"}, Description: "Drop one commit; every descendant is replayed without its change, including across merges. Dropping the root makes its child the new root. Dropping a merge commit removes everything it merged in (merge_dropped warning); a merge whose merged-in commits are all dropped disappears (merge_emptied warning)."},
+			{Op: "fold", Required: []string{"op", "hashes", "anchor"}, Description: "Fold multiple commits into one at the position of the oldest member. hashes must contain at least two non-merge commits on one line of history (each an ancestor of the next, merges in between are fine); anchor must be one of hashes and provides author/date/message metadata."},
 			{Op: "smart_adjust", Required: []string{"op", "hashes", "adjustment"}, Description: "Adjust selected commit author dates with the same weighted distribution as the TUI smart adjust field. adjustment accepts +10h, -30m, 1d, or compound values like 1h +30m."},
 			{Op: "distribute", Required: []string{"op", "hashes", "days", "total_hours"}, Optional: []string{"per_day_hours", "start_date"}, Description: "Spread selected commits across business days: total_hours of effort is allocated by commit weight and filled sequentially into per-day working windows (default 8h/day, 09:00 start), skipping weekends; effort crossing a window boundary carries into the next working window, so realized effort sums to total_hours. start_date (YYYY-MM-DD) defaults to the oldest selected commit's date. Fails with schedule_capacity_exceeded when total_hours exceeds days x per_day_hours."},
 		},
@@ -674,8 +678,8 @@ func toolHelp() HelpResponse {
 		},
 		ResponseShapes: map[string]string{
 			"list":     "{ok, ref, head, branch, total, limit, offset, remaining, truncated, commits[], errors[]}; with --fields each commit object contains only the requested keys",
-			"validate": "{ok, ref, head, summary{commits_affected, dates_changed, before{min,max}, after{min,max}}, resolved_operations[], warnings[], errors[]}",
-			"apply":    "{ok, ref, head (pre-rewrite tip), new_head (tip after rewrite), summary, backup_ref, changed_refs{old_hash: new_hash}, warnings[], errors[]}",
+			"validate": "{ok, ref, head, summary{commits_affected, commits_rewritten, dates_changed, before{min,max}, after{min,max}}, resolved_operations[], warnings[], errors[]}",
+			"apply":    "{ok, ref, head (pre-rewrite tip), new_head (tip after rewrite), summary, backup_ref, changed_refs{old_hash: new_hash, a dropped commit maps to the commit now in its place and a dropped root to \"\"}, updated_refs[], warnings[], errors[]}",
 			"backups":  "{ok, backups[{name, ref, created_at}], errors[]}",
 			"restore":  "{ok, backup_ref, restored_refs[], warnings[], errors[]}",
 		},
@@ -683,43 +687,49 @@ func toolHelp() HelpResponse {
 			"ambiguous_hash",
 			"apply_failed",
 			"author_identity_incomplete",
-			"backup_failed",
 			"backup_not_found",
+			"branch_checked_out_elsewhere",
 			"confirmation_required",
 			"count_commits_failed",
+			"detached_head",
 			"duplicate_operation",
+			"empty_history",
 			"expected_head_mismatch",
 			"fold_anchor_not_in_group",
+			"fold_contains_merge",
+			"fold_group_inconsistent",
+			"fold_not_linear",
 			"fold_requires_multiple_commits",
 			"hash_not_found",
 			"hash_not_reachable",
+			"invalid_adjustment",
 			"invalid_author_date",
 			"invalid_committer_date",
 			"invalid_date",
 			"invalid_date_filter",
 			"invalid_date_range",
+			"invalid_days",
 			"invalid_distribute_schedule",
 			"invalid_field",
 			"invalid_hash",
-			"invalid_adjustment",
-			"invalid_days",
 			"invalid_per_day_hours",
 			"invalid_start_date",
 			"invalid_total_hours",
-			"list_commits_failed",
 			"list_backups_failed",
-			"merge_replay_unsupported",
+			"list_commits_failed",
 			"missing_expected_head",
 			"missing_hash",
 			"missing_plan",
 			"missing_ref",
 			"no_backups_found",
 			"open_repository_failed",
+			"plan_failed",
 			"read_plan_failed",
+			"ref_not_branch",
 			"ref_not_checked_out",
+			"replay_conflict",
 			"resolve_ref_failed",
 			"restore_failed",
-			"root_replay_unsupported",
 			"schedule_capacity_exceeded",
 			"signing_failed",
 			"smart_adjust_requires_multiple_commits",
@@ -727,17 +737,23 @@ func toolHelp() HelpResponse {
 			"unsupported_plan_version",
 		},
 		WarningCodes: []string{
+			"branch_not_moved",
+			"committer_matches_author",
 			"date_after_child",
 			"date_before_parent",
-			"committer_matches_author",
 			"empty_edit",
+			"merge_dropped",
+			"merge_emptied",
+			"tag_not_moved",
 			"unsigned_commit",
 		},
 		SafetyNotes: []string{
 			"apply refuses to run without --yes.",
-			"apply validates the plan before rewriting history.",
-			"apply requires the plan ref to be the checked-out HEAD ref.",
-			"apply creates refs/backtrack-backup/* before real rewrites.",
+			"apply validates the plan, including a full in-memory replay, before rewriting history.",
+			"apply rewrites the plan's local branch; a detached HEAD, a non-branch ref or a branch checked out in another worktree is refused.",
+			"apply creates refs/backtrack-backup/* before real rewrites and moves every ref in one atomic transaction (recorded in the reflog), so either all branches move or none.",
+			"Replays never run git hooks and keep commit messages byte for byte.",
+			"Tags are never moved; tag_not_moved warns when a tag points at a rewritten commit.",
 			"restore refuses to run without --yes.",
 			"No-op plans return ok without creating a backup.",
 			"Rewritten commits are re-signed: per-email key first, else user.signingkey when commit.gpgsign is on (only for user.email or the key's own UIDs). A required signature that cannot be produced aborts apply with signing_failed before any ref moves.",
@@ -781,7 +797,7 @@ func validatePlanFromPath(repoPath string, planPath string) (validationResult, i
 }
 
 func validatePlan(repo *gitops.Repository, plan Plan) validationResult {
-	result := validationResult{plan: plan, firstIndex: -1}
+	result := validationResult{plan: plan}
 	if plan.Version != planVersion {
 		result.errors = append(result.errors, errorObject("unsupported_plan_version", fmt.Sprintf("plan version must be %d", planVersion)))
 	}
@@ -806,15 +822,16 @@ func validatePlan(repo *gitops.Repository, plan Plan) validationResult {
 		result.errors = append(result.errors, Error{Code: "expected_head_mismatch", Message: "ref moved since plan was created", Hash: plan.ExpectedHead})
 	}
 
-	commits, err := commitsForRef(repo, ref)
+	commits, err := repo.ListCommitsTopo(ref, false)
 	if err != nil {
 		result.errors = append(result.errors, errorObject("list_commits_failed", err.Error()))
 		return result
 	}
 	result.commits = commits
 	resolver := newHashResolver(commits)
+	loadStats := func(hashes []string) error { return loadSelectedStats(repo, commits, hashes) }
 
-	changes, resolved, warnings, errors := resolveOperations(plan.Operations, resolver, commits)
+	changes, resolved, warnings, errors := resolveOperations(plan.Operations, resolver, commits, loadStats)
 	result.changes = changes
 	result.resolved = resolved
 	result.warnings = warnings
@@ -823,17 +840,114 @@ func validatePlan(repo *gitops.Repository, plan Plan) validationResult {
 		return result
 	}
 
-	result.errors = append(result.errors, validateReplayLimits(changes, commits)...)
-	if len(result.errors) > 0 {
+	// The engine replays the whole plan without writing commits or moving
+	// refs, so structural problems and replay conflicts surface here rather
+	// than halfway through apply.
+	rewrite, err := gitops.NewHistoryRewriter(repo).PlanBranch(plumbing.ReferenceName(ref), changes)
+	if err != nil {
+		result.errors = append(result.errors, planErrors(err)...)
 		return result
 	}
+	result.rewrite = rewrite
 	result.warnings = append(result.warnings, validateDateOrdering(changes, commits)...)
+	result.warnings = append(result.warnings, rewriteWarnings(rewrite)...)
 	summary := buildPlanSummary(changes, commits)
+	summary.CommitsRewritten = rewrite.Rewritten()
 	result.summary = &summary
 	return result
 }
 
-func resolveOperations(operations []PlanOperation, resolver hashResolver, commits []gitops.CommitInfo) ([]gitops.ForgeChange, []PlanOperation, []Warning, []Error) {
+// planErrors converts an engine refusal into tool errors, one per problem.
+func planErrors(err error) []Error {
+	var planErrs gitops.PlanErrors
+	if errors.As(err, &planErrs) {
+		out := make([]Error, 0, len(planErrs))
+		for _, planErr := range planErrs {
+			out = append(out, planErrorObject(planErr))
+		}
+		return out
+	}
+	var conflict *gitops.ConflictError
+	if errors.As(err, &conflict) {
+		return []Error{{Code: "replay_conflict", Message: err.Error(), Hash: strings.ToLower(conflict.Commit.String())}}
+	}
+	return []Error{errorObject("plan_failed", err.Error())}
+}
+
+// rewriteWarnings reports side effects of a valid plan that are easy to miss.
+func rewriteWarnings(plan *gitops.RewritePlan) []Warning {
+	var warnings []Warning
+	for _, hash := range sortedHashes(mapKeys(plan.DroppedMerges)) {
+		warnings = append(warnings, Warning{Code: "merge_dropped", Message: fmt.Sprintf("dropping this merge also removes the %d commit(s) it merged in from %s", plan.DroppedMerges[hash], plan.Branch.Short()), Hash: strings.ToLower(hash.String())})
+	}
+	for _, hash := range sortedHashes(plan.EmptiedMerges) {
+		warnings = append(warnings, Warning{Code: "merge_emptied", Message: "every commit this merge brought in was dropped, so the merge itself is removed", Hash: strings.ToLower(hash.String())})
+	}
+	tags := make([]string, 0, len(plan.TagsOnRewritten))
+	for tag := range plan.TagsOnRewritten {
+		tags = append(tags, tag)
+	}
+	sort.Strings(tags)
+	for _, tag := range tags {
+		warnings = append(warnings, Warning{Code: "tag_not_moved", Message: tag + " points at a rewritten commit and keeps pointing at the old history", Hash: strings.ToLower(plan.TagsOnRewritten[tag].String())})
+	}
+	warnings = append(warnings, skippedRefWarnings(plan.SkippedRefs)...)
+	return warnings
+}
+
+func skippedRefWarnings(skipped []gitops.SkippedRef) []Warning {
+	warnings := make([]Warning, 0, len(skipped))
+	for _, ref := range skipped {
+		warnings = append(warnings, Warning{Code: "branch_not_moved", Message: ref.Ref + " was left on the old history: " + ref.Reason})
+	}
+	return warnings
+}
+
+func mapKeys(values map[plumbing.Hash]int) []plumbing.Hash {
+	keys := make([]plumbing.Hash, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func sortedHashes(hashes []plumbing.Hash) []plumbing.Hash {
+	sorted := append([]plumbing.Hash(nil), hashes...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].String() < sorted[j].String() })
+	return sorted
+}
+
+// loadSelectedStats fills in additions/deletions for the given commits only;
+// smart_adjust and distribute weigh commits by size, nothing else needs it.
+func loadSelectedStats(repo *gitops.Repository, commits []gitops.CommitInfo, hashes []string) error {
+	wanted := make(map[string]bool, len(hashes))
+	for _, hash := range hashes {
+		wanted[strings.ToLower(hash)] = true
+	}
+	var load []plumbing.Hash
+	for _, commit := range commits {
+		if wanted[commit.Hash.String()] && !commit.StatsLoaded {
+			load = append(load, commit.Hash)
+		}
+	}
+	if len(load) == 0 {
+		return nil
+	}
+	stats, err := repo.LoadCommitStats(load)
+	if err != nil {
+		return err
+	}
+	for i := range commits {
+		if stat, ok := stats[commits[i].Hash]; ok {
+			commits[i].Additions = stat.Additions
+			commits[i].Deletions = stat.Deletions
+			commits[i].StatsLoaded = true
+		}
+	}
+	return nil
+}
+
+func resolveOperations(operations []PlanOperation, resolver hashResolver, commits []gitops.CommitInfo, loadStats func([]string) error) ([]gitops.ForgeChange, []PlanOperation, []Warning, []Error) {
 	var changes []gitops.ForgeChange
 	var resolved []PlanOperation
 	var warnings []Warning
@@ -958,6 +1072,10 @@ func resolveOperations(operations []PlanOperation, resolver hashResolver, commit
 				continue
 			}
 
+			if err := loadStats(resolvedHashes); err != nil {
+				errorsOut = append(errorsOut, errorObject("list_commits_failed", err.Error()))
+				continue
+			}
 			smartChanges := smartAdjustChanges(commits, resolvedHashes, adjustment)
 			changes = append(changes, smartChanges...)
 			resolved = append(resolved, PlanOperation{Op: "smart_adjust", Hashes: resolvedHashes, Adjustment: op.Adjustment})
@@ -1003,6 +1121,10 @@ func resolveOperations(operations []PlanOperation, resolver hashResolver, commit
 				continue
 			}
 
+			if err := loadStats(resolvedHashes); err != nil {
+				errorsOut = append(errorsOut, errorObject("list_commits_failed", err.Error()))
+				continue
+			}
 			schedule := gitops.DistributeSchedule{
 				Days:        *op.Days,
 				PerDayHours: floatValueOr(op.PerDayHours),
@@ -1181,48 +1303,6 @@ func (r hashResolver) resolve(value string) (string, []Error) {
 	return matches[0], nil
 }
 
-func validateReplayLimits(changes []gitops.ForgeChange, commits []gitops.CommitInfo) []Error {
-	changeByHash := make(map[string]gitops.ForgeChange, len(changes))
-	for _, change := range changes {
-		changeByHash[change.OriginalHash.String()] = change
-	}
-	firstRewrite := -1
-	for i := len(commits) - 1; i >= 0; i-- {
-		if change, ok := changeByHash[commits[i].Hash.String()]; ok && change.HasChanges() {
-			firstRewrite = i
-			break
-		}
-	}
-	if firstRewrite == -1 {
-		return nil
-	}
-	hasReplay := false
-	for _, change := range changes {
-		if change.Operation == gitops.ForgeDrop || change.Operation == gitops.ForgeCombine {
-			hasReplay = true
-			break
-		}
-	}
-	if !hasReplay {
-		return nil
-	}
-	var errorsOut []Error
-	oldestFirst := make([]gitops.CommitInfo, len(commits))
-	for i := range commits {
-		oldestFirst[len(commits)-1-i] = commits[i]
-	}
-	oldestIndex := len(commits) - 1 - firstRewrite
-	if oldestIndex >= 0 && oldestIndex < len(oldestFirst) && len(oldestFirst[oldestIndex].Parents) == 0 {
-		errorsOut = append(errorsOut, Error{Code: "root_replay_unsupported", Message: "dropping or folding from the root commit is not supported", Hash: oldestFirst[oldestIndex].Hash.String()})
-	}
-	for _, commit := range oldestFirst[oldestIndex:] {
-		if len(commit.Parents) > 1 {
-			errorsOut = append(errorsOut, Error{Code: "merge_replay_unsupported", Message: "dropping or folding across merge commits is not supported", Hash: commit.Hash.String()})
-		}
-	}
-	return errorsOut
-}
-
 func smartAdjustChanges(commits []gitops.CommitInfo, selectedHashes []string, timeToAdd time.Duration) []gitops.ForgeChange {
 	adjustments := calculateSmartTimeAdjust(commits, selectedHashes, timeToAdd)
 	if len(adjustments) == 0 {
@@ -1371,25 +1451,6 @@ func resolveRef(repo *gitops.Repository, refArg string) (string, string, string,
 	return ref.Name().String(), strings.ToLower(ref.Hash().String()), branch, nil
 }
 
-func commitsForRef(repo *gitops.Repository, ref string) ([]gitops.CommitInfo, error) {
-	commits, _, err := repo.ListCommitsFromRefWithGraph(ref)
-	return commits, err
-}
-
-func ensureRefCheckedOut(repo *gitops.Repository, ref string, expectedHead string) error {
-	head, err := repo.GetHead()
-	if err != nil {
-		return err
-	}
-	if head.Name().String() != ref {
-		return fmt.Errorf("plan ref %s is not the checked out HEAD ref %s", ref, head.Name().String())
-	}
-	if strings.ToLower(head.Hash().String()) != expectedHead {
-		return fmt.Errorf("HEAD changed from %s to %s", expectedHead, head.Hash().String())
-	}
-	return nil
-}
-
 func readPlan(path string) (Plan, error) {
 	var plan Plan
 	data, err := os.ReadFile(path)
@@ -1441,10 +1502,16 @@ func jsonCommits(commits []gitops.CommitInfo, withStats bool) []Commit {
 	return out
 }
 
+// changedRefsJSON renders old -> new commit ids; a dropped root has no
+// replacement and maps to "".
 func changedRefsJSON(refs map[plumbing.Hash]plumbing.Hash) map[string]string {
 	out := make(map[string]string, len(refs))
 	for oldHash, newHash := range refs {
-		out[strings.ToLower(oldHash.String())] = strings.ToLower(newHash.String())
+		value := ""
+		if !newHash.IsZero() {
+			value = strings.ToLower(newHash.String())
+		}
+		out[strings.ToLower(oldHash.String())] = value
 	}
 	return out
 }

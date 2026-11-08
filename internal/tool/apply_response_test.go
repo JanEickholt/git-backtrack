@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestValidateRootDropReportsOnlyRootError(t *testing.T) {
+func TestApplyDropsRootCommit(t *testing.T) {
 	dir := initGitRepo(t)
 	commitFile(t, dir, "a.txt", "a\n", "a")
 	root := strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD"))
@@ -16,13 +16,21 @@ func TestValidateRootDropReportsOnlyRootError(t *testing.T) {
 	planPath := writePlan(t, dir, Plan{Version: 1, Ref: "main", ExpectedHead: head, Operations: []PlanOperation{{Op: "drop", Hash: root}}})
 
 	var stdout bytes.Buffer
-	Run([]string{"validate", "--path", dir, "--plan", planPath, "--json"}, &stdout, &bytes.Buffer{})
-	var response ValidateResponse
+	if status := Run([]string{"apply", "--path", dir, "--plan", planPath, "--json", "--yes"}, &stdout, &bytes.Buffer{}); status != 0 {
+		t.Fatalf("status = %d, output = %s", status, stdout.String())
+	}
+	var response ApplyResponse
 	if err := json.Unmarshal(stdout.Bytes(), &response); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if len(response.Errors) != 1 || response.Errors[0].Code != "root_replay_unsupported" {
-		t.Fatalf("errors = %+v, want only root_replay_unsupported", response.Errors)
+	if got, ok := response.ChangedRefs[root]; !ok || got != "" {
+		t.Fatalf("changed_refs[root] = %q (present %v), want empty string", got, ok)
+	}
+	if parents := strings.TrimSpace(gitOutput(t, dir, "log", "-1", "--format=%P", "HEAD")); parents != "" {
+		t.Fatalf("new root has parents %q", parents)
+	}
+	if subjects := strings.TrimSpace(gitOutput(t, dir, "log", "--format=%s")); subjects != "b" {
+		t.Fatalf("log = %q, want only b", subjects)
 	}
 }
 

@@ -3,6 +3,7 @@ package tool
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -34,8 +35,9 @@ func buildDatedRepo(t *testing.T) (dir string, hashes []string, head string) {
 		"2024-01-02T09:00:00Z",
 		"2024-01-03T09:00:00Z",
 	}
+	// One file per commit, so dropping any commit replays cleanly.
 	for i, date := range dates {
-		commitFileDated(t, dir, "file.txt", strings.Repeat("x", i+1)+"\n", "commit "+date, date)
+		commitFileDated(t, dir, fmt.Sprintf("file%d.txt", i), strings.Repeat("x", i+1)+"\n", "commit "+date, date)
 		hashes = append(hashes, strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD")))
 	}
 	head = hashes[len(hashes)-1]

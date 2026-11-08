@@ -151,10 +151,13 @@ func dedupe(values []string) []string {
 }
 
 type PlanSummary struct {
-	CommitsAffected int      `json:"commits_affected"`
-	DatesChanged    int      `json:"dates_changed"`
-	Before          DateSpan `json:"before"`
-	After           DateSpan `json:"after"`
+	// CommitsAffected counts the commits the plan's operations name;
+	// CommitsRewritten also counts descendants that get new hashes.
+	CommitsAffected  int      `json:"commits_affected"`
+	CommitsRewritten int      `json:"commits_rewritten"`
+	DatesChanged     int      `json:"dates_changed"`
+	Before           DateSpan `json:"before"`
+	After            DateSpan `json:"after"`
 }
 
 type DateSpan struct {

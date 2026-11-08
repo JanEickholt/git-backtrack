@@ -3,8 +3,6 @@ package gitops
 import (
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,7 +10,6 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
 var ErrNotAGitRepository = errors.New("not a git repository")
@@ -46,19 +43,27 @@ func (f LogFilter) GitArgs() []string {
 	return args
 }
 
+// openOptions lets Open work from a subdirectory and inside linked worktrees,
+// whose refs and objects live in the main repository's common dir.
+var openOptions = &git.PlainOpenOptions{DetectDotGit: true, EnableDotGitCommonDir: true}
+
 func Open(path string) (*Repository, error) {
-	repo, err := git.PlainOpen(path)
+	repo, err := git.PlainOpenWithOptions(path, openOptions)
 	if err != nil {
 		if errors.Is(err, git.ErrRepositoryNotExists) {
 			return nil, ErrNotAGitRepository
 		}
 		return nil, fmt.Errorf("failed to open repository: %w", err)
 	}
-	return &Repository{repo: repo, path: path}, nil
+	root := path
+	if worktree, err := repo.Worktree(); err == nil {
+		root = worktree.Filesystem.Root()
+	}
+	return &Repository{repo: repo, path: root}, nil
 }
 
 func (r *Repository) Reload() error {
-	repo, err := git.PlainOpen(r.path)
+	repo, err := git.PlainOpenWithOptions(r.path, openOptions)
 	if err != nil {
 		return fmt.Errorf("failed to reopen repository: %w", err)
 	}
@@ -72,10 +77,6 @@ func (r *Repository) ListAllCommits() ([]CommitInfo, error) {
 
 func (r *Repository) ListAllCommitsWithStats(includeStats bool) ([]CommitInfo, error) {
 	return r.listCommitInfoFromGit(includeStats, "--exclude=refs/backtrack-backup/*", "--all")
-}
-
-func (r *Repository) ListCommitsFromRef(refName string) ([]CommitInfo, error) {
-	return r.ListCommitsFromRefWithStats(refName, true)
 }
 
 func (r *Repository) ListCommitsFromRefWithStats(refName string, includeStats bool) ([]CommitInfo, error) {
@@ -93,12 +94,15 @@ func (r *Repository) ListCommitsFromRefWithStats(refName string, includeStats bo
 	return commits, nil
 }
 
+// ListCommitsTopo lists every commit reachable from refName newest first in
+// topological order (children before parents), which date-based sorting
+// cannot guarantee once dates were rewritten out of order.
+func (r *Repository) ListCommitsTopo(refName string, includeStats bool) ([]CommitInfo, error) {
+	return r.ListCommitsFromRefWindowWithStats(refName, includeStats, 0, 0, LogFilter{})
+}
+
 func (r *Repository) ListCommitsFromRefWindowWithStats(refName string, includeStats bool, limit int, offset int, filter LogFilter) ([]CommitInfo, error) {
 	filterArgs := filter.GitArgs()
-	if limit <= 0 && offset <= 0 && len(filterArgs) == 0 {
-		return r.ListCommitsFromRefWithStats(refName, includeStats)
-	}
-
 	args := []string{"--topo-order"}
 	args = append(args, filterArgs...)
 	if offset > 0 {
@@ -388,34 +392,16 @@ func parseCommitStatsLog(output string) map[plumbing.Hash]CommitStats {
 }
 
 func (r *Repository) gitOutput(args ...string) (string, error) {
-	cmd := exec.Command("git", append([]string{"-C", r.path}, args...)...)
-	cmd.Env = os.Environ()
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		text := strings.TrimSpace(string(output))
-		if text == "" {
-			return "", err
-		}
-		return "", fmt.Errorf("git %s: %s: %w", strings.Join(args, " "), text, err)
-	}
-	return string(output), nil
+	return execGit(r.path, nil, nil, args...)
 }
 
+// SwitchBranch checks out a local branch with git itself, so filters,
+// sparse checkouts and local changes behave exactly like `git switch`.
 func (r *Repository) SwitchBranch(branchName string) error {
-	w, err := r.repo.Worktree()
-	if err != nil {
-		return fmt.Errorf("failed to get worktree: %w", err)
-	}
-
-	refName := plumbing.ReferenceName("refs/heads/" + branchName)
-	err = w.Checkout(&git.CheckoutOptions{
-		Branch: refName,
-	})
-	if err != nil {
+	if _, err := r.gitOutput("switch", "--no-guess", "--quiet", branchName); err != nil {
 		return fmt.Errorf("failed to checkout branch %s: %w", branchName, err)
 	}
-
-	return nil
+	return r.Reload()
 }
 
 func (r *Repository) GetHead() (*plumbing.Reference, error) {
@@ -446,36 +432,6 @@ func (r *Repository) ListBranches() ([]string, error) {
 	return names, nil
 }
 
-func commitHistory(repo *git.Repository, start plumbing.Hash, commits *[]CommitInfo, seen map[plumbing.Hash]bool) error {
-	return walkCommitHistory(repo, start, seen, func(commit *object.Commit) error {
-		*commits = append(*commits, commitInfo(commit))
-		return nil
-	})
-}
-
-func commitInfo(commit *object.Commit) CommitInfo {
-	stats, _ := commit.Stats()
-	additions := 0
-	deletions := 0
-	for _, stat := range stats {
-		additions += stat.Addition
-		deletions += stat.Deletion
-	}
-
-	return CommitInfo{
-		Hash:        commit.Hash,
-		ShortHash:   commit.Hash.String()[:7],
-		AuthorName:  commit.Author.Name,
-		AuthorEmail: commit.Author.Email,
-		AuthorDate:  commit.Author.When,
-		Message:     commit.Message,
-		Parents:     commit.ParentHashes,
-		Additions:   additions,
-		Deletions:   deletions,
-		StatsLoaded: true,
-	}
-}
-
 func (r *Repository) markUnpushedCommits(commits []CommitInfo, branchName string) error {
 	if branchName == "" {
 		return nil
@@ -502,8 +458,4 @@ func (r *Repository) markUnpushedCommits(commits []CommitInfo, branchName string
 		}
 	}
 	return nil
-}
-
-func (r *Repository) GetRepository() *git.Repository {
-	return r.repo
 }

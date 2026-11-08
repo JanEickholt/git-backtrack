@@ -85,12 +85,28 @@ type AuthorInfo struct {
 }
 
 type RewriteResult struct {
-	BackupRef   string
+	// BackupRef is the refs/backtrack-backup/<timestamp> prefix holding every
+	// local branch as it was before the rewrite (empty when no ref moved).
+	BackupRef string
+	// ChangedRefs maps every replaced or removed commit to the commit that now
+	// takes its place: the rewritten commit, the fold it joined, or for a
+	// dropped commit its rewritten parent (zero when a dropped root left
+	// nothing behind).
 	ChangedRefs map[plumbing.Hash]plumbing.Hash
 	// NewHead is the checked-out branch tip after the rewrite (zero when the
 	// tip did not change).
 	NewHead plumbing.Hash
+	// UpdatedRefs lists the branch refs that moved.
+	UpdatedRefs []string
+	// SkippedRefs lists branches whose tip was rewritten but which were left
+	// pointing at the old history.
+	SkippedRefs []SkippedRef
 	// Unsigned lists rewritten commits left unsigned although signing was
 	// configured; only populated when HistoryRewriter.AllowUnsigned is set.
 	Unsigned []plumbing.Hash
+}
+
+type SkippedRef struct {
+	Ref    string
+	Reason string
 }

@@ -24,12 +24,13 @@ func TestDropAndRestoreKeepWorktreeInSync(t *testing.T) {
 		t.Fatalf("open repo: %v", err)
 	}
 	rewriter := NewHistoryRewriter(repo)
-	backup, err := rewriter.CreateFullBackup()
+	result, err := rewriter.ApplyChanges([]ForgeChange{{OriginalHash: plumbing.NewHash(dropHash), Operation: ForgeDrop}})
 	if err != nil {
-		t.Fatalf("backup: %v", err)
-	}
-	if _, err := rewriter.ApplyChanges([]ForgeChange{{OriginalHash: plumbing.NewHash(dropHash), Operation: ForgeDrop}}); err != nil {
 		t.Fatalf("apply: %v", err)
+	}
+	backup := result.BackupRef
+	if backup == "" {
+		t.Fatalf("apply did not report a backup ref")
 	}
 	if status := strings.TrimSpace(gitOutput(t, dir, "status", "--porcelain")); status != "" {
 		t.Fatalf("status after drop not clean:\n%s", status)

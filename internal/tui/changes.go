@@ -141,6 +141,23 @@ func (m *Model) removeChange(hash string) {
 	m.rebuildEditMap()
 }
 
+// dissolveFolds removes every fold that contains one of hashes, so no fold is
+// left with a member that now carries a different operation.
+func (m *Model) dissolveFolds(hashes []string) {
+	for _, hash := range hashes {
+		change := m.editMap[hash]
+		if change == nil || change.Operation != gitops.ForgeCombine {
+			continue
+		}
+		members := append([]plumbing.Hash{change.OriginalHash}, change.CombineGroup...)
+		for _, member := range members {
+			if other := m.editMap[member.String()]; other != nil && other.Operation == gitops.ForgeCombine {
+				m.removeChange(member.String())
+			}
+		}
+	}
+}
+
 func (m Model) selectedCommitInfos() []gitops.CommitInfo {
 	selected := make([]gitops.CommitInfo, 0)
 	for _, commit := range m.commits {
@@ -173,6 +190,7 @@ func (m *Model) toggleDropForCommits(commits []gitops.CommitInfo) {
 			}
 			continue
 		}
+		m.dissolveFolds([]string{hash})
 		m.setChange(gitops.ForgeChange{
 			OriginalHash: commit.Hash,
 			Operation:    gitops.ForgeDrop,
@@ -202,6 +220,13 @@ func (m *Model) toggleCombineForCommits(commits []gitops.CommitInfo, anchor plum
 		}
 	}
 
+	if !allCombined {
+		hashes := make([]string, len(commits))
+		for i, commit := range commits {
+			hashes[i] = commit.Hash.String()
+		}
+		m.dissolveFolds(hashes)
+	}
 	for _, commit := range commits {
 		hash := commit.Hash.String()
 		if allCombined {
