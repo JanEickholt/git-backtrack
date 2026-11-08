@@ -69,7 +69,7 @@ func main() {
 
 	if *debugMode {
 		fmt.Println("Debug mode - testing git operations...")
-		commits, err := repo.ListAllCommitsWithStats(false)
+		commits, err := repo.ListAllCommitsWithStats(gitops.DefaultGraphOrder(), false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error listing commits: %v\n", err)
 			os.Exit(1)

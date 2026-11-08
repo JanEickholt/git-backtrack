@@ -3,8 +3,8 @@ package gitops
 import (
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -100,12 +100,19 @@ func (r *Repository) Reload() error {
 	return nil
 }
 
-func (r *Repository) ListAllCommitsWithStats(includeStats bool) ([]CommitInfo, error) {
-	return r.listCommitInfoFromGit(includeStats, "--exclude=refs/backtrack-backup/*", "--all")
+// allBranchesArgs selects every ref except the backup namespaces, whose old
+// and rewritten tips would otherwise show up as stray histories.
+var allBranchesArgs = []string{"--exclude=" + backupRefRoot + "*", "--exclude=" + rewrittenRefRoot + "*", "--all"}
+
+// ListAllCommitsWithStats lists the commits of every branch in order.
+func (r *Repository) ListAllCommitsWithStats(order GraphOrder, includeStats bool) ([]CommitInfo, error) {
+	return r.listCommitInfo(includeStats, append(order.GitLogArgs(), allBranchesArgs...)...)
 }
 
-func (r *Repository) ListCommitsFromRefWithStats(refName string, includeStats bool) ([]CommitInfo, error) {
-	commits, err := r.listCommitInfoFromGit(includeStats, refName)
+// ListCommitsFromRefWithStats lists the commits reachable from refName in
+// order, marking those not on the branch's upstream yet.
+func (r *Repository) ListCommitsFromRefWithStats(refName string, order GraphOrder, includeStats bool) ([]CommitInfo, error) {
+	commits, err := r.listCommitInfo(includeStats, append(order.GitLogArgs(), refName)...)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +148,7 @@ func (r *Repository) ListCommitsFromRefWindowWithStats(refName string, includeSt
 	}
 	args = append(args, refName)
 
-	commits, err := r.listCommitInfoFromGitPreservingOrder(includeStats, args...)
+	commits, err := r.listCommitInfo(includeStats && email == nil, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -150,6 +157,17 @@ func (r *Repository) ListCommitsFromRefWindowWithStats(refName string, includeSt
 		commits = commits[min(max(offset, 0), len(commits)):]
 		if limit > 0 && len(commits) > limit {
 			commits = commits[:limit]
+		}
+		if includeStats {
+			hashes := make([]plumbing.Hash, len(commits))
+			for i := range commits {
+				hashes[i] = commits[i].Hash
+			}
+			stats, err := r.LoadCommitStats(hashes)
+			if err != nil {
+				return nil, err
+			}
+			attachStats(commits, stats)
 		}
 	}
 
@@ -167,9 +185,6 @@ func (r *Repository) CountCommitsFromRef(refName string, filter LogFilter) (int,
 		commits, err := r.ListCommitsFromRefWindowWithStats(refName, false, 0, 0, filter)
 		return len(commits), err
 	}
-	if err := r.Reload(); err != nil {
-		return 0, err
-	}
 	args := []string{"rev-list", "--count"}
 	args = append(args, filter.GitArgs()...)
 	args = append(args, refName)
@@ -185,7 +200,7 @@ func (r *Repository) CountCommitsFromRef(refName string, filter LogFilter) (int,
 }
 
 func (r *Repository) ListAllCommitsWithGraphOrderAndStats(order GraphOrder, includeStats bool) ([]CommitInfo, *Graph, error) {
-	return r.listCommitsWithGraphAndStats(order, includeStats, "", "--exclude=refs/backtrack-backup/*", "--all")
+	return r.listCommitsWithGraphAndStats(order, includeStats, "", allBranchesArgs...)
 }
 
 func (r *Repository) ListCommitsFromRefWithGraphOrderAndStats(refName string, order GraphOrder, includeStats bool) ([]CommitInfo, *Graph, error) {
@@ -197,10 +212,6 @@ func (r *Repository) ListCommitsFromRefWithGraphOrderAndStats(refName string, or
 }
 
 func (r *Repository) listCommitsWithGraphAndStats(order GraphOrder, includeStats bool, branchName string, refArgs ...string) ([]CommitInfo, *Graph, error) {
-	if err := r.Reload(); err != nil {
-		return nil, nil, err
-	}
-
 	args := []string{"log", "--no-color", "--graph"}
 	args = append(args, order.GitLogArgs()...)
 	args = append(args, "--format="+graphCommitMarker+"%H")
@@ -213,7 +224,7 @@ func (r *Repository) listCommitsWithGraphAndStats(order GraphOrder, includeStats
 	graph := ParseGraphRows(output)
 	infoArgs := append([]string{}, order.GitLogArgs()...)
 	infoArgs = append(infoArgs, refArgs...)
-	commitInfos, err := r.listCommitInfoFromGit(includeStats, infoArgs...)
+	commitInfos, err := r.listCommitInfo(includeStats, infoArgs...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -246,88 +257,65 @@ func (r *Repository) listCommitsWithGraphAndStats(order GraphOrder, includeStats
 	return commits, graph, nil
 }
 
-func (r *Repository) listCommitInfoFromGit(includeStats bool, refArgs ...string) ([]CommitInfo, error) {
-	return r.listCommitInfoFromGitSorted(includeStats, true, refArgs...)
-}
+// commitFormat prints the CommitInfo fields separated by NUL bytes, and git
+// log -z ends every commit with one too. No field can contain a NUL, so every
+// message parses, control bytes included.
+const (
+	commitFormat = "--format=%H%x00%an%x00%ae%x00%aI%x00%P%x00%B"
+	commitFields = 6
+)
 
-func (r *Repository) listCommitInfoFromGitPreservingOrder(includeStats bool, refArgs ...string) ([]CommitInfo, error) {
-	return r.listCommitInfoFromGitSorted(includeStats, false, refArgs...)
-}
-
-func (r *Repository) listCommitInfoFromGitSorted(includeStats bool, sortByAuthorDate bool, refArgs ...string) ([]CommitInfo, error) {
-	if err := r.Reload(); err != nil {
-		return nil, err
-	}
-
-	args := []string{
-		"log",
-		"--no-color",
-		"--format=" + commitRecordMarker + "%H%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%B%x1f",
-	}
-	if includeStats {
-		args = append(args, "--numstat", "--diff-merges=first-parent")
-	}
-	args = append(args, refArgs...)
-	output, err := r.gitOutput(args...)
+// listCommitInfo runs git log with args and returns the commits in the order
+// git prints them, with line stats when includeStats is set.
+func (r *Repository) listCommitInfo(includeStats bool, args ...string) ([]CommitInfo, error) {
+	output, err := r.gitOutput(append([]string{"log", "--no-color", "-z", commitFormat}, args...)...)
 	if err != nil {
 		return nil, err
 	}
-
-	commits := parseCommitInfoLog(output, includeStats)
-	if sortByAuthorDate {
-		sort.Slice(commits, func(i, j int) bool {
-			return commits[i].AuthorDate.After(commits[j].AuthorDate)
-		})
+	commits := parseCommitInfoLog(output)
+	if !includeStats {
+		return commits, nil
 	}
+	stats, err := r.loadStats(nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	attachStats(commits, stats)
 	return commits, nil
 }
 
-const commitRecordMarker = "\x1e"
+func attachStats(commits []CommitInfo, stats map[plumbing.Hash]CommitStats) {
+	for i := range commits {
+		stat := stats[commits[i].Hash]
+		commits[i].Additions = stat.Additions
+		commits[i].Deletions = stat.Deletions
+		commits[i].StatsLoaded = true
+	}
+}
 
-func parseCommitInfoLog(output string, includeStats bool) []CommitInfo {
-	records := strings.Split(output, commitRecordMarker)
-	commits := make([]CommitInfo, 0, len(records))
-	seen := make(map[plumbing.Hash]bool)
-
-	for _, record := range records {
-		record = strings.TrimLeft(record, "\n")
-		if strings.TrimSpace(record) == "" {
+func parseCommitInfoLog(output string) []CommitInfo {
+	fields := strings.Split(output, "\x00")
+	commits := make([]CommitInfo, 0, len(fields)/commitFields)
+	for i := 0; i+commitFields <= len(fields); i += commitFields {
+		record := fields[i : i+commitFields]
+		hash := plumbing.NewHash(strings.TrimSpace(record[0]))
+		if hash.IsZero() {
 			continue
 		}
-
-		fields := strings.SplitN(record, "\x1f", 7)
-		if len(fields) != 7 {
-			continue
-		}
-
-		hash := plumbing.NewHash(fields[0])
-		if hash.IsZero() || seen[hash] {
-			continue
-		}
-		seen[hash] = true
-
-		date, err := time.Parse(time.RFC3339, fields[3])
+		date, err := time.Parse(time.RFC3339, record[3])
 		if err != nil {
 			date = time.Time{}
 		}
-
-		message := strings.TrimRight(fields[5], "\n")
-		additions, deletions := parseNumstatTotals(fields[6])
-
 		commits = append(commits, CommitInfo{
 			Hash:        hash,
 			ShortHash:   hash.String()[:7],
-			AuthorName:  fields[1],
-			AuthorEmail: fields[2],
+			AuthorName:  record[1],
+			AuthorEmail: record[2],
 			AuthorDate:  date,
-			Message:     message,
-			Parents:     parseParentHashes(fields[4]),
-			Additions:   additions,
-			Deletions:   deletions,
-			StatsLoaded: includeStats,
+			Message:     strings.TrimRight(record[5], "\n"),
+			Parents:     parseParentHashes(record[4]),
 		})
 	}
-
 	return commits
 }
 
@@ -365,19 +353,23 @@ func (r *Repository) LoadCommitStats(hashes []plumbing.Hash) (map[plumbing.Hash]
 	if len(hashes) == 0 {
 		return map[plumbing.Hash]CommitStats{}, nil
 	}
-
-	args := []string{
-		"log",
-		"--no-color",
-		"--no-walk",
-		"--numstat",
-		"--diff-merges=first-parent",
-		"--format=" + commitRecordMarker + "%H%x1f%x1f",
-	}
+	// Over stdin, since a whole history overflows the argument list.
+	var revs strings.Builder
 	for _, hash := range hashes {
-		args = append(args, hash.String())
+		revs.WriteString(hash.String() + "\n")
 	}
-	output, err := r.gitOutput(args...)
+	return r.loadStats(strings.NewReader(revs.String()), "--no-walk", "--stdin")
+}
+
+// commitRecordMarker starts every commit in loadStats output. The format
+// holds only the hash and numstat quotes paths with control bytes, so the
+// marker cannot appear elsewhere.
+const commitRecordMarker = "\x1e"
+
+// loadStats returns the line stats of the commits git log selects with args
+// (and stdin, if any); merges count against their first parent.
+func (r *Repository) loadStats(stdin io.Reader, args ...string) (map[plumbing.Hash]CommitStats, error) {
+	output, err := execGit(r.path, stdin, nil, append([]string{"log", "--no-color", "--numstat", "--diff-merges=first-parent", "--format=" + commitRecordMarker + "%H%x1f%x1f"}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -447,18 +439,20 @@ func (r *Repository) ListBranches() ([]string, error) {
 	return names, nil
 }
 
-func (r *Repository) markUnpushedCommits(commits []CommitInfo, branchName string) error {
+// markUnpushedCommits flags the commits of branchName its upstream does not
+// have yet. Without an upstream nothing is flagged.
+func (r *Repository) markUnpushedCommits(commits []CommitInfo, branchName string) {
 	if branchName == "" {
-		return nil
+		return
 	}
 	upstream, err := r.gitOutput("rev-parse", "--abbrev-ref", branchName+"@{upstream}")
 	upstream = strings.TrimSpace(upstream)
 	if err != nil || upstream == "" {
-		return nil
+		return
 	}
 	output, err := r.gitOutput("rev-list", "--no-color", "refs/heads/"+branchName, "--not", upstream)
 	if err != nil {
-		return nil
+		return
 	}
 	unpushed := make(map[string]bool)
 	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
@@ -472,5 +466,4 @@ func (r *Repository) markUnpushedCommits(commits []CommitInfo, branchName string
 			commits[i].IsUnpushed = true
 		}
 	}
-	return nil
 }

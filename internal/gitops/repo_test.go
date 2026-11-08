@@ -7,26 +7,19 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 )
 
-func TestParseCommitInfoLogKeepsMultilineMessageAndStats(t *testing.T) {
-	output := commitRecordMarker + "1111111111111111111111111111111111111111\x1f" +
-		"Test User\x1ftest@example.com\x1f2024-01-02T03:04:05+02:00\x1f" +
-		"2222222222222222222222222222222222222222 3333333333333333333333333333333333333333\x1f" +
-		"subject\n\nbody paragraph\x1f\n\n" +
-		"3\t1\tfile.go\n" +
-		"-\t-\tbinary.dat\n" +
-		"7\t2\tdir/file.go\n"
+func TestParseCommitInfoLogKeepsEveryMessageByte(t *testing.T) {
+	output := "1111111111111111111111111111111111111111\x00Test User\x00test@example.com\x002024-01-02T03:04:05+02:00\x00" +
+		"2222222222222222222222222222222222222222 3333333333333333333333333333333333333333\x00" +
+		"subject\n\nbody \x1e with \x1f separators\n\x00" +
+		"4444444444444444444444444444444444444444\x00Root\x00root@example.com\x002024-01-01T00:00:00Z\x00\x00root\n\x00"
 
-	commits := parseCommitInfoLog(output, true)
-	if len(commits) != 1 {
-		t.Fatalf("len(commits) = %d, want 1", len(commits))
+	commits := parseCommitInfoLog(output)
+	if len(commits) != 2 {
+		t.Fatalf("len(commits) = %d, want 2", len(commits))
 	}
-
 	commit := commits[0]
-	if commit.Hash != plumbing.NewHash("1111111111111111111111111111111111111111") {
-		t.Fatalf("hash = %s", commit.Hash)
-	}
-	if commit.ShortHash != "1111111" {
-		t.Fatalf("short hash = %q", commit.ShortHash)
+	if commit.Hash != plumbing.NewHash("1111111111111111111111111111111111111111") || commit.ShortHash != "1111111" {
+		t.Fatalf("hash = %s short %q", commit.Hash, commit.ShortHash)
 	}
 	if commit.AuthorName != "Test User" || commit.AuthorEmail != "test@example.com" {
 		t.Fatalf("author = %q <%q>", commit.AuthorName, commit.AuthorEmail)
@@ -35,36 +28,33 @@ func TestParseCommitInfoLogKeepsMultilineMessageAndStats(t *testing.T) {
 	if !commit.AuthorDate.Equal(wantDate) {
 		t.Fatalf("date = %s, want %s", commit.AuthorDate, wantDate)
 	}
-	if commit.Message != "subject\n\nbody paragraph" {
+	if commit.Message != "subject\n\nbody \x1e with \x1f separators" {
 		t.Fatalf("message = %q", commit.Message)
 	}
 	if len(commit.Parents) != 2 {
 		t.Fatalf("parents = %d, want 2", len(commit.Parents))
 	}
-	if commit.Additions != 10 || commit.Deletions != 3 {
-		t.Fatalf("stats = +%d -%d, want +10 -3", commit.Additions, commit.Deletions)
-	}
-	if !commit.StatsLoaded {
-		t.Fatal("StatsLoaded = false, want true")
+	if root := commits[1]; root.AuthorName != "Root" || len(root.Parents) != 0 || root.Message != "root" {
+		t.Fatalf("root commit = %+v", root)
 	}
 }
 
-func TestParseCommitInfoLogCanSkipStats(t *testing.T) {
-	output := commitRecordMarker + "1111111111111111111111111111111111111111\x1f" +
-		"Test User\x1ftest@example.com\x1f2024-01-02T03:04:05+02:00\x1f" +
-		"\x1fsubject\n\nbody paragraph\x1f"
-
-	commits := parseCommitInfoLog(output, false)
-	if len(commits) != 1 {
-		t.Fatalf("len(commits) = %d, want 1", len(commits))
+// Commit messages may hold the bytes older parsers used as separators; such
+// commits must still be listed and resolvable.
+func TestListCommitsKeepsMessagesWithSeparatorBytes(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "weird\x1esep\x1fhere")
+	commitFile(t, dir, "b.txt", "b\n", "b")
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
 	}
-
-	commit := commits[0]
-	if commit.Additions != 0 || commit.Deletions != 0 {
-		t.Fatalf("stats = +%d -%d, want +0 -0", commit.Additions, commit.Deletions)
+	commits, err := repo.ListCommitsTopo("refs/heads/main", true)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if commit.StatsLoaded {
-		t.Fatal("StatsLoaded = true, want false")
+	if len(commits) != 2 || commits[1].Message != "weird\x1esep\x1fhere" || !commits[1].StatsLoaded || commits[1].Additions != 1 {
+		t.Fatalf("commits = %+v, want both, the odd message intact with stats", commits)
 	}
 }
 

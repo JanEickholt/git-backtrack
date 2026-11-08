@@ -98,6 +98,11 @@ func TestListAuthorAndEmailFiltersCombine(t *testing.T) {
 			t.Errorf("%v: subjects %q total %d, want %q", tc.args, got, response.Total, tc.want)
 		}
 	}
+
+	paged := runListResponse(t, dir, "--email", "bob", "--stats", "--limit", "1", "--offset", "1")
+	if len(paged.Commits) != 1 || paged.Commits[0].Subject != "bob" || paged.Commits[0].Additions == nil || *paged.Commits[0].Additions != 1 {
+		t.Fatalf("--email page with --stats = %+v, want commit bob with one addition", paged.Commits)
+	}
 }
 
 func TestValidateRejectsPlanWithoutOperationsAndBrokenIdentities(t *testing.T) {

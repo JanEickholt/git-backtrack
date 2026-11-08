@@ -181,19 +181,20 @@ func NewModelWithOptions(repo *gitops.Repository, options Options) Model {
 	}
 }
 
-// loadCommits lists what the overview shows: the checked-out branch, or every
-// branch while HEAD is detached, with the graph unless options turn it off.
+// loadCommits lists what the overview shows, in the configured order: the
+// checked-out branch, or every branch while HEAD is detached, with the graph
+// unless options turn it off.
 func loadCommits(repo *gitops.Repository, branch string, options Options) ([]gitops.CommitInfo, *gitops.Graph, error) {
 	var commits []gitops.CommitInfo
 	var graph *gitops.Graph
 	var err error
 	switch {
 	case branch != "" && options.disablesGraph():
-		commits, err = repo.ListCommitsFromRefWithStats("refs/heads/"+branch, false)
+		commits, err = repo.ListCommitsFromRefWithStats("refs/heads/"+branch, options.GraphOrder, false)
 	case branch != "":
 		commits, graph, err = repo.ListCommitsFromRefWithGraphOrderAndStats("refs/heads/"+branch, options.GraphOrder, false)
 	case options.disablesGraph():
-		commits, err = repo.ListAllCommitsWithStats(false)
+		commits, err = repo.ListAllCommitsWithStats(options.GraphOrder, false)
 	default:
 		commits, graph, err = repo.ListAllCommitsWithGraphOrderAndStats(options.GraphOrder, false)
 	}
@@ -207,7 +208,8 @@ func loadAuthorHistory(repo *gitops.Repository, currentBranch string, fallback [
 	if currentBranch == "" {
 		return fallback
 	}
-	commits, err := repo.ListAllCommitsWithStats(false)
+	// Newest authors first, for completion.
+	commits, err := repo.ListAllCommitsWithStats(gitops.GraphOrderAuthorDate, false)
 	if err != nil {
 		return fallback
 	}
