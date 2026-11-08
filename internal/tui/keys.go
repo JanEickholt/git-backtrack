@@ -57,7 +57,7 @@ func defaultKeyMap() keyMap {
 		Drop:         key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "drop")),
 		Combine:      key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "fold")),
 		Undo:         key.NewBinding(key.WithKeys("u", "ctrl+z"), key.WithHelp("u", "undo")),
-		Reset:        key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "reset")),
+		Reset:        key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "clear change")),
 		Refresh:      key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh")),
 		Apply:        key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "apply")),
 		Quit:         key.NewBinding(key.WithKeys("q", "ctrl+c"), key.WithHelp("q", "quit")),

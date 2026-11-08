@@ -164,8 +164,13 @@ func TestRestoreReviewsMovesBeforeApplying(t *testing.T) {
 	m = updated.(Model)
 	rewritten, _ := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
 
-	updated, _ = m.openBackupRestore()
+	// R opens the backups from the commit list, as its footer says.
+	m.state = ViewList
+	updated, _ = m.handleListKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
 	m = updated.(Model)
+	if m.state != ViewBackupRestore {
+		t.Fatalf("R in the commit list moved to state %v, want the backup list", m.state)
+	}
 	updated, _ = m.handleBackupRestoreKey(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(Model)
 	if m.restorePlan == nil || len(m.restorePlan.Moves) != 1 {

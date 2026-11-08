@@ -2176,6 +2176,9 @@ func (m Model) renderListFooter(selectedCount int) string {
 		actions = append(actions, footerAction{key: "T", label: "fix time"})
 	}
 	actions = append(actions, footerAction{key: "X", label: "shorten"})
+	if idx := m.list.Index(); idx >= 0 && idx < len(m.commits) && m.editMap[m.commits[idx].Hash.String()] != nil {
+		actions = append(actions, footerAction{key: "c", label: "clear"})
+	}
 	if len(m.undoStack) > 0 {
 		actions = append(actions, footerAction{key: "u", label: "undo"})
 	}

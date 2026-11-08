@@ -831,7 +831,7 @@ func TestHandleListKeyResetRemovesChange(t *testing.T) {
 		t.Fatalf("editQueue len before reset = %d, want 1", len(m.editQueue))
 	}
 
-	updated, _ := m.handleListKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+	updated, _ := m.handleListKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
 	m = updated.(Model)
 
 	if len(m.editQueue) != 0 {
