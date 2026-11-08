@@ -187,8 +187,8 @@ func TestApplyChangesAllowUnsignedReportsUnsignedCommits(t *testing.T) {
 		t.Fatalf("apply changes: %v", err)
 	}
 	newHash := result.ChangedRefs[plumbing.NewHash(targetHash)]
-	if len(result.Unsigned) != 1 || result.Unsigned[0] != newHash {
-		t.Fatalf("unsigned = %v, want [%s]", result.Unsigned, newHash)
+	if len(result.Unsigned) != 1 || result.Unsigned[0] != plumbing.NewHash(targetHash) {
+		t.Fatalf("unsigned = %v, want the original commit [%s]", result.Unsigned, targetHash)
 	}
 	if result.NewHead != newHash {
 		t.Fatalf("new head = %s, want %s", result.NewHead, newHash)

@@ -165,7 +165,7 @@ func (hr *HistoryRewriter) signRewritten(signer *commitSigner, result *RewriteRe
 		return hash, err
 	}
 	if !signed && signer.base.SignCommits {
-		result.Unsigned = append(result.Unsigned, signedHash)
+		result.Unsigned = append(result.Unsigned, original)
 	}
 	return signedHash, nil
 }

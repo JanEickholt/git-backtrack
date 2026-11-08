@@ -156,8 +156,9 @@ type RewriteResult struct {
 	// SkippedRefs lists branches whose tip was rewritten but which were left
 	// pointing at the old history.
 	SkippedRefs []SkippedRef
-	// Unsigned lists rewritten commits left unsigned although signing was
-	// configured; only populated when HistoryRewriter.AllowUnsigned is set.
+	// Unsigned lists the original commits whose rewrite was left unsigned
+	// although signing was configured; only populated when
+	// HistoryRewriter.AllowUnsigned is set.
 	Unsigned []plumbing.Hash
 }
 
