@@ -72,8 +72,10 @@ type Model struct {
 	pushIndex    int
 	pushStatus   string
 	revertStatus string
-	// editErr explains why the edit screen refused to save.
+	// editErr and batchErr explain why the edit or batch screen refused
+	// the input.
 	editErr     string
+	batchErr    string
 	backups     []string
 	backupIndex int
 	// restorePlan is the restore waiting for confirmation, nil while the

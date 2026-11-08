@@ -102,6 +102,7 @@ func (m Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.initBatchFields()
+		m.batchErr = ""
 		m.state = ViewBatchEdit
 		return m, nil
 
@@ -121,6 +122,7 @@ func (m Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.selectedCommits = selected
 		m.initBatchFields()
+		m.batchErr = ""
 		m.batchFields[m.batchFocus].Blur()
 		m.batchFocus = 2
 		m.batchFields[m.batchFocus].SetValue(adjustmentText)

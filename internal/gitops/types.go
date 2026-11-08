@@ -102,9 +102,18 @@ func (a AuthorInfo) Validate() error {
 		return errors.New("author email is empty")
 	}
 	for _, part := range []string{a.Name, a.Email} {
-		if strings.ContainsAny(part, "<>\n\r\x00") {
-			return fmt.Errorf("%q contains <, >, a line break or a NUL byte", part)
+		if err := ValidateIdentityPart(part); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+// ValidateIdentityPart refuses a name or email that would break the commit
+// header it is written into.
+func ValidateIdentityPart(part string) error {
+	if strings.ContainsAny(part, "<>\n\r\x00") {
+		return fmt.Errorf("%q contains <, >, a line break or a NUL byte", part)
 	}
 	return nil
 }

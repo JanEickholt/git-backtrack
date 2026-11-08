@@ -260,3 +260,52 @@ func TestAllowUnsignedSettingLetsKeylessRewritesThrough(t *testing.T) {
 		t.Fatalf("head = %q, want the unsigned rewrite b2 N", got)
 	}
 }
+
+// The batch screen applies its fields to every selected commit on top of
+// their queued changes, and refuses input it cannot apply as typed.
+func TestBatchEditAppliesOrRefusesInput(t *testing.T) {
+	when := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+	commits := testCommits("a", "b", "c")
+	for i := range commits {
+		commits[i].AuthorName, commits[i].AuthorEmail, commits[i].AuthorDate = "Jan", "jan@example.com", when
+	}
+	batch := func(m Model, values ...string) Model {
+		m.state = ViewBatchEdit
+		m.initBatchFields()
+		for i, value := range values {
+			m.batchFields[i].SetValue(value)
+		}
+		updated, _ := m.applyBatchChanges()
+		return updated.(Model)
+	}
+	newModel := func() Model {
+		m := Model{keys: defaultKeyMap(), commits: commits, selectedCommits: map[string]bool{}, completeIdx: noCompletionIndex}
+		m.toggleDropForCommits([]gitops.CommitInfo{commits[2]})
+		m.selectedCommits[commits[0].Hash.String()] = true
+		m.selectedCommits[commits[2].Hash.String()] = true
+		return m
+	}
+
+	for _, values := range [][]string{{"", "", "+2 hours later"}, {"Bad <Name>"}, {"", "", "", "", "soon"}, {"", "", "", "", "", "1x"}} {
+		m := batch(newModel(), values...)
+		if m.state != ViewBatchEdit || m.batchErr == "" || len(m.editQueue) != 1 {
+			t.Fatalf("%q: state %v err %q queue %+v, want the batch screen to stay open with an error", values, m.state, m.batchErr, m.editQueue)
+		}
+		if !strings.Contains(m.renderBatchEditView(), "Cannot apply") {
+			t.Fatalf("%q: batch view does not show the error", values)
+		}
+	}
+
+	m := batch(newModel(), "New Name", "", "+2h", "new message")
+	edited := m.editMap[commits[0].Hash.String()]
+	if m.state != ViewList || edited == nil || edited.NewAuthor == nil || *edited.NewAuthor != (gitops.AuthorInfo{Name: "New Name", Email: "jan@example.com"}) ||
+		edited.NewDate == nil || !edited.NewDate.Equal(when.Add(2*time.Hour)) || edited.NewMessage != "new message" {
+		t.Fatalf("state %v edited %+v, want the author, a 2h later date and the message", m.state, edited)
+	}
+	if dropped := m.editMap[commits[2].Hash.String()]; dropped == nil || dropped.Operation != gitops.ForgeDrop {
+		t.Fatalf("the dropped commit became %+v, want it still dropped", dropped)
+	}
+	if _, touched := m.editMap[commits[1].Hash.String()]; touched {
+		t.Fatal("an unselected commit was changed")
+	}
+}

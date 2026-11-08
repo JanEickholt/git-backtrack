@@ -156,262 +156,118 @@ func (m *Model) acceptBatchCompletion(requireSelected bool) bool {
 	return true
 }
 
+// batchInput is the batch edit screen, validated. Empty fields leave that
+// part of every selected commit as it is.
+type batchInput struct {
+	name, email, message string
+	shift, spread, smart time.Duration
+}
+
+func (m Model) parseBatchInput() (batchInput, error) {
+	field := func(i int) string { return strings.TrimSpace(m.batchFields[i].Value()) }
+	in := batchInput{name: field(0), email: field(1), message: field(3)}
+	for _, part := range []string{in.name, in.email} {
+		if err := gitops.ValidateIdentityPart(part); err != nil {
+			return in, err
+		}
+	}
+	for _, duration := range []struct {
+		label string
+		value string
+		into  *time.Duration
+	}{{"time adjust", field(2), &in.shift}, {"time spread", field(4), &in.spread}, {"smart adjust", field(5), &in.smart}} {
+		if duration.value == "" {
+			continue
+		}
+		parsed, ok := gitops.ParseAdjustment(duration.value)
+		if !ok {
+			return in, fmt.Errorf("invalid %s %q: use durations like +2h, -30m or 1d", duration.label, duration.value)
+		}
+		*duration.into = parsed
+	}
+	return in, nil
+}
+
+// batchChange applies the batch fields on top of the commit's queued change.
+// Dropped and folded commits are left alone (ok is false).
+func batchChange(commit gitops.CommitInfo, queued *gitops.ForgeChange, in batchInput) (change gitops.ForgeChange, ok bool) {
+	change = gitops.ForgeChange{OriginalHash: commit.Hash}
+	if queued != nil {
+		if queued.Operation != gitops.ForgeEdit {
+			return change, false
+		}
+		change = *queued
+	}
+	if in.name != "" || in.email != "" {
+		author := gitops.AuthorInfo{Name: commit.AuthorName, Email: commit.AuthorEmail}
+		if change.NewAuthor != nil {
+			author = *change.NewAuthor
+		}
+		if in.name != "" {
+			author.Name = in.name
+		}
+		if in.email != "" {
+			author.Email = in.email
+		}
+		change.NewAuthor = &author
+	}
+	if in.shift != 0 {
+		date := commit.AuthorDate
+		if change.NewDate != nil {
+			date = *change.NewDate
+		}
+		date = date.Add(in.shift)
+		change.NewDate = &date
+	}
+	if in.message != "" {
+		change.NewMessage = in.message
+	}
+	return change, true
+}
+
 func (m Model) applyBatchChanges() (tea.Model, tea.Cmd) {
-	name := strings.TrimSpace(m.batchFields[0].Value())
-	email := strings.TrimSpace(m.batchFields[1].Value())
-	timeAdjust := strings.TrimSpace(m.batchFields[2].Value())
-	newMessage := strings.TrimSpace(m.batchFields[3].Value())
-	timeSpread := strings.TrimSpace(m.batchFields[4].Value())
-	smartAdjust := strings.TrimSpace(m.batchFields[5].Value())
+	in, err := m.parseBatchInput()
+	if err != nil {
+		m.batchErr = err.Error()
+		return m, nil
+	}
+	m.batchErr = ""
 	before := cloneForgeChanges(m.editQueue)
-
-	if m.editMap == nil {
-		m.editMap = make(map[string]*gitops.ForgeChange)
-	}
-
-	// Parse time spread duration if provided
-	var timeSpreadDuration time.Duration
-	var hasTimeSpread bool
-	if timeSpread != "" {
-		if d, ok := parseDuration(timeSpread); ok {
-			timeSpreadDuration = d
-			hasTimeSpread = true
-		}
-	}
-
-	var smartAdjustDuration time.Duration
-	var hasSmartAdjust bool
-	if smartAdjust != "" {
-		if d, ok := parseDuration(smartAdjust); ok {
-			smartAdjustDuration = d
-			hasSmartAdjust = true
-		}
-	}
-
-	for hashStr, selected := range m.selectedCommits {
-		if !selected {
+	for _, commit := range m.commits {
+		if !m.selectedCommits[commit.Hash.String()] {
 			continue
 		}
-
-		var commit *gitops.CommitInfo
-		for i := range m.commits {
-			if m.commits[i].Hash.String() == hashStr {
-				commit = &m.commits[i]
-				break
-			}
-		}
-		if commit == nil {
-			continue
-		}
-
-		// Start with existing change if any, otherwise create new
-		var change gitops.ForgeChange
-		existingChange := m.editMap[hashStr]
-		if existingChange != nil && (existingChange.Operation == gitops.ForgeDrop || existingChange.Operation == gitops.ForgeCombine) {
-			continue
-		}
-		if existingChange != nil {
-			change = *existingChange // Copy existing changes
-		} else {
-			change = gitops.ForgeChange{
-				OriginalHash: commit.Hash,
-			}
-		}
-
-		// Merge author changes: preserve existing values if new ones are empty
-		if name != "" || email != "" {
-			newAuthor := &gitops.AuthorInfo{
-				Name:  name,
-				Email: email,
-			}
-			// Preserve existing modified values if batch input is empty
-			if existingChange != nil && existingChange.NewAuthor != nil {
-				if name == "" {
-					newAuthor.Name = existingChange.NewAuthor.Name
-				}
-				if email == "" {
-					newAuthor.Email = existingChange.NewAuthor.Email
-				}
-			} else {
-				// Use original commit values if batch input is empty
-				if name == "" {
-					newAuthor.Name = commit.AuthorName
-				}
-				if email == "" {
-					newAuthor.Email = commit.AuthorEmail
-				}
-			}
-			change.NewAuthor = newAuthor
-		}
-
-		// Merge time adjustment: accumulate on top of existing modified date
-		if timeAdjust != "" {
-			// Start from existing modified date if present, otherwise from original
-			baseDate := commit.AuthorDate
-			if existingChange != nil && existingChange.NewDate != nil {
-				baseDate = *existingChange.NewDate
-			}
-			adjustedDate, err := adjustTime(baseDate, timeAdjust)
-			if err == nil {
-				change.NewDate = &adjustedDate
-			}
-		}
-
-		// Merge message: use provided message, otherwise preserve existing
-		if newMessage != "" {
-			change.NewMessage = newMessage
-		} else if existingChange != nil && existingChange.NewMessage != "" {
-			// Preserve existing message change
-			change.NewMessage = existingChange.NewMessage
-		}
-
-		if change.HasChanges() {
-			if m.editMap[hashStr] != nil {
-				for i, c := range m.editQueue {
-					if c.OriginalHash.String() == hashStr {
-						changeCopy := change
-						m.editQueue[i] = changeCopy
-						break
-					}
-				}
-			} else {
-				changeCopy := change
-				m.editQueue = append(m.editQueue, changeCopy)
-			}
-		} else if m.editMap != nil && m.editMap[hashStr] != nil {
-			newQueue := make([]gitops.ForgeChange, 0, len(m.editQueue))
-			for _, c := range m.editQueue {
-				if c.OriginalHash.String() != hashStr {
-					newQueue = append(newQueue, c)
-				}
-			}
-			m.editQueue = newQueue
+		if change, ok := batchChange(commit, m.editMap[commit.Hash.String()], in); ok && change.HasChanges() {
+			m.setChange(change)
 		}
 	}
-
-	// Rebuild editMap pointers since slice modifications may have invalidated them
-	m.editMap = make(map[string]*gitops.ForgeChange)
-	for i := range m.editQueue {
-		m.editMap[m.editQueue[i].OriginalHash.String()] = &m.editQueue[i]
-	}
-
-	if hasSmartAdjust {
+	if in.smart != 0 {
 		// Smart adjust weighs commits by size; line stats load lazily (and
 		// not at all while line diffs are hidden), so fetch what is missing.
 		m.loadSelectedLineStats()
-		smartAdjustMap := calculateSmartTimeAdjust(m.commits, m.selectedCommits, smartAdjustDuration)
-		for hashStr, smartDuration := range smartAdjustMap {
-			if smartDuration == 0 {
-				continue
-			}
-			existingChange := m.editMap[hashStr]
-			if existingChange != nil && existingChange.Operation != gitops.ForgeEdit {
-				continue
-			}
-			var change gitops.ForgeChange
-			if existingChange != nil {
-				change = *existingChange
-			} else {
-				for i := range m.commits {
-					if m.commits[i].Hash.String() == hashStr {
-						change = gitops.ForgeChange{OriginalHash: m.commits[i].Hash}
-						break
-					}
-				}
-			}
-
-			baseDate := change.NewDate
-			if baseDate == nil {
-				for i := range m.commits {
-					if m.commits[i].Hash.String() == hashStr {
-						baseDate = &m.commits[i].AuthorDate
-						break
-					}
-				}
-			}
-			if baseDate != nil {
-				newDate := baseDate.Add(smartDuration)
-				change.NewDate = &newDate
-			}
-
-			if existingChange != nil {
-				for i, c := range m.editQueue {
-					if c.OriginalHash.String() == hashStr {
-						m.editQueue[i] = change
-						break
-					}
-				}
-			} else {
-				m.editQueue = append(m.editQueue, change)
-			}
-		}
-
-		m.editMap = make(map[string]*gitops.ForgeChange)
-		for i := range m.editQueue {
-			m.editMap[m.editQueue[i].OriginalHash.String()] = &m.editQueue[i]
-		}
+		m.shiftDates(calculateSmartTimeAdjust(m.commits, m.selectedCommits, in.smart))
 	}
-
-	if hasTimeSpread {
-		timeSpreadMap := calculateTimeSpread(m.commits, m.selectedCommits, timeSpreadDuration, m.editMap)
-		for hashStr, spreadDuration := range timeSpreadMap {
-			if spreadDuration == 0 {
-				continue
-			}
-			existingChange := m.editMap[hashStr]
-			if existingChange != nil && existingChange.Operation != gitops.ForgeEdit {
-				continue
-			}
-			var change gitops.ForgeChange
-			if existingChange != nil {
-				change = *existingChange
-			} else {
-				for i := range m.commits {
-					if m.commits[i].Hash.String() == hashStr {
-						change = gitops.ForgeChange{
-							OriginalHash: m.commits[i].Hash,
-						}
-						break
-					}
-				}
-			}
-
-			baseDate := change.NewDate
-			if baseDate == nil {
-				for i := range m.commits {
-					if m.commits[i].Hash.String() == hashStr {
-						baseDate = &m.commits[i].AuthorDate
-						break
-					}
-				}
-			}
-			if baseDate != nil {
-				newDate := baseDate.Add(spreadDuration)
-				change.NewDate = &newDate
-			}
-
-			if existingChange != nil {
-				for i, c := range m.editQueue {
-					if c.OriginalHash.String() == hashStr {
-						m.editQueue[i] = change
-						break
-					}
-				}
-			} else {
-				m.editQueue = append(m.editQueue, change)
-			}
-		}
-
-		m.editMap = make(map[string]*gitops.ForgeChange)
-		for i := range m.editQueue {
-			m.editMap[m.editQueue[i].OriginalHash.String()] = &m.editQueue[i]
-		}
+	if in.spread != 0 {
+		m.shiftDates(calculateTimeSpread(m.commits, m.selectedCommits, in.spread, m.editMap))
 	}
-
 	m.recordUndoIfChanged(before)
 	m.selectedCommits = make(map[string]bool)
 	m.state = ViewList
 	return m, nil
+}
+
+// shiftDates moves the queued or original author date of every commit in
+// shifts by its duration; dropped and folded commits keep theirs.
+func (m *Model) shiftDates(shifts map[string]time.Duration) {
+	for _, commit := range m.commits {
+		shift := shifts[commit.Hash.String()]
+		if shift == 0 {
+			continue
+		}
+		if change, ok := batchChange(commit, m.editMap[commit.Hash.String()], batchInput{shift: shift}); ok {
+			m.setChange(change)
+		}
+	}
 }
 
 func (m Model) renderBatchEditView() string {
@@ -461,6 +317,10 @@ func (m Model) renderBatchEditView() string {
 		b.WriteString("\n")
 	}
 
+	if m.batchErr != "" {
+		b.WriteString(errorStyle.Render("Cannot apply: " + m.batchErr))
+		b.WriteString("\n")
+	}
 	b.WriteString("\n")
 	actions := []footerAction{{key: "tab", label: "next"}}
 	if _, ok := batchCompletionKind(m.batchFocus); ok {

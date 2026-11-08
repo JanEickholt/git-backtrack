@@ -62,7 +62,7 @@ Changes are queued first and nothing is written until you apply them. Keys in th
 | `a` | Review and apply the queued changes |
 | `q` | Quit |
 
-The edit screen refuses input it cannot save as typed (an unparsable date, an identity with `<`, `>` or line breaks, an empty email) and says why, instead of silently dropping it. Applying (`a`) opens a confirm screen with the planned rewrite: how many commits get new hashes, replay conflicts, refused folds, dropped merges, and tags or branches left behind. `enter` applies it.
+The edit and batch screens refuse input they cannot apply as typed (an unparsable date or duration, an identity with `<`, `>` or line breaks, an empty email) and say why, instead of silently dropping it. Applying (`a`) opens a confirm screen with the planned rewrite: how many commits get new hashes, replay conflicts, refused folds, dropped merges, and tags or branches left behind. `enter` applies it.
 
 The result screen lists the stored accounts with a GitHub or GitLab token: `↑`/`↓` picks one, `enter` pushes the rewritten branch with a lease (it only replaces the remote branch while that still points where this repository last saw it), `F` force-pushes without that check, and `R` restores a backup.
 
