@@ -5,7 +5,7 @@
 Requirements and supported repositories:
 
 - git 2.45 or newer for drops and folds (they replay history with `git merge-tree` on trees); edits alone work with older versions.
-- Normal repositories, linked worktrees, sparse checkouts and bare repositories. Repositories using the reftable ref format or SHA-256 object names cannot be opened (the go-git library does not read them); the error says so.
+- Normal repositories, linked worktrees, sparse checkouts, bare repositories and shallow clones (everything above the shallow boundary; the boundary commits themselves lack their parents and are refused). Repositories using the reftable ref format or SHA-256 object names cannot be opened (the go-git library does not read them); the error says so.
 
 ## Install
 
@@ -160,7 +160,7 @@ Hashes may be full 40-character hashes or unambiguous hex prefixes of at least 7
 - `smart_adjust` shifts author dates like the TUI smart adjust. Provide at least two commits in newest-first order and an `adjustment` such as `+10h`, `-30m`, `1d`, or `1h +30m`. The newest selected commit receives the full adjustment, the oldest stays fixed, and commits in between are weighted by size and subject type.
 - `distribute` spreads the selected commits over business days: `total_hours` of effort is split by commit weight and filled into working windows of `per_day_hours` (default 8, starting 09:00) over `days` days from `start_date` (default: the oldest selected commit's day), skipping weekends. It fails with `schedule_capacity_exceeded` when `total_hours` exceeds `days × per_day_hours`.
 
-`validate` replays the whole plan in memory without writing commits or moving refs, so replay conflicts (`replay_conflict`, naming the commit and files), invalid folds and refused branches are reported before `apply`. It may leave unreferenced tree objects behind, which `git gc` prunes. Rewriting is refused for a detached HEAD (`detached_head`), a branch checked out in another worktree (`branch_checked_out_elsewhere`), and a branch with a merge, cherry-pick, revert, rebase or bisect in progress (`operation_in_progress`).
+`validate` replays the whole plan in memory without writing commits or moving refs, so replay conflicts (`replay_conflict`, naming the commit and files), invalid folds and refused branches are reported before `apply`. It may leave unreferenced tree objects behind, which `git gc` prunes. Rewriting is refused for a detached HEAD (`detached_head`), a branch checked out in another worktree (`branch_checked_out_elsewhere`), a branch with a merge, cherry-pick, revert, rebase or bisect in progress in any worktree (`operation_in_progress`), and changes to the boundary commits of a shallow clone, whose parents are missing (`shallow_boundary`; deepen the clone with `git fetch --deepen=<n>` first). Dates before 1970 cannot be stored in a commit (`invalid_author_date`, `invalid_committer_date`).
 
 ### Warnings
 

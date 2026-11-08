@@ -233,10 +233,8 @@ func (hr *HistoryRewriter) PlanBranch(branch plumbing.ReferenceName, changes []F
 	if head, err := hr.repo.repo.Head(); err == nil && head.Name().IsBranch() && !hr.repo.isBare() {
 		plan.headBranch = head.Name()
 	}
-	if operation, err := hr.operationInProgress(branch, plan.headBranch); err != nil {
-		return nil, err
-	} else if operation != "" {
-		return nil, PlanErrors{{Code: "operation_in_progress", Message: "a " + operation + " is in progress in this worktree; finish or abort it before rewriting " + branch.Short()}}
+	if operation, worktree := hr.operationInProgress(branch, plan.headBranch); operation != "" {
+		return nil, PlanErrors{{Code: "operation_in_progress", Message: "a " + operation + " is in progress in " + worktree + "; finish or abort it before rewriting " + branch.Short()}}
 	}
 	if plan.changes, plan.groups, err = normalizeChanges(changes); err != nil {
 		return nil, err
@@ -248,6 +246,13 @@ func (hr *HistoryRewriter) PlanBranch(branch plumbing.ReferenceName, changes []F
 		return nil, err
 	}
 	if err := plan.validateStructure(); err != nil {
+		return nil, err
+	}
+	shallow, err := hr.repo.shallowCommits()
+	if err != nil {
+		return nil, err
+	}
+	if err := plan.refuseShallowBoundary(shallow); err != nil {
 		return nil, err
 	}
 
@@ -349,6 +354,18 @@ func normalizeChanges(changes []ForgeChange) (map[plumbing.Hash]ForgeChange, map
 				continue
 			}
 		}
+		if change.NewDate != nil {
+			if err := ValidateCommitDate(*change.NewDate); err != nil {
+				errs = append(errs, &PlanError{Code: "invalid_author_date", Hash: change.OriginalHash, Message: "author date " + err.Error()})
+				continue
+			}
+		}
+		if change.NewCommitterDate != nil {
+			if err := ValidateCommitDate(*change.NewCommitterDate); err != nil {
+				errs = append(errs, &PlanError{Code: "invalid_committer_date", Hash: change.OriginalHash, Message: "committer date " + err.Error()})
+				continue
+			}
+		}
 		byHash[change.OriginalHash] = change
 	}
 
@@ -435,6 +452,23 @@ func (p *RewritePlan) validateStructure() error {
 				errs = append(errs, &PlanError{Code: "fold_not_linear", Hash: group.members[i], Message: fmt.Sprintf("fold members must lie on one line of history, but %s does not descend from %s", shortHash(group.members[i]), shortHash(group.members[i-1]))})
 				break
 			}
+		}
+	}
+	if len(errs) > 0 {
+		return sortPlanErrors(errs)
+	}
+	return nil
+}
+
+// refuseShallowBoundary rejects changes to the commits a shallow clone was
+// cut off below. Their parents are not in the repository, so a rewritten
+// boundary commit, or a child moved onto a dropped one, would point at
+// missing objects.
+func (p *RewritePlan) refuseShallowBoundary(shallow map[plumbing.Hash]bool) error {
+	var errs PlanErrors
+	for hash := range p.changes {
+		if shallow[hash] {
+			errs = append(errs, &PlanError{Code: "shallow_boundary", Hash: hash, Message: "commit sits at the shallow clone boundary and its parents are missing; deepen the clone first (git fetch --deepen=<n> or --unshallow)"})
 		}
 	}
 	if len(errs) > 0 {

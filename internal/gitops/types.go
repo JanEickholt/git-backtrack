@@ -109,6 +109,15 @@ func (a AuthorInfo) Validate() error {
 	return nil
 }
 
+// ValidateCommitDate refuses dates a commit cannot hold: git stores them as
+// seconds since 1970-01-01 UTC and rejects anything earlier.
+func ValidateCommitDate(date time.Time) error {
+	if date.Before(time.Unix(0, 0)) {
+		return fmt.Errorf("%s is before 1970-01-01, which git cannot store", date.Format(time.RFC3339))
+	}
+	return nil
+}
+
 type RewriteResult struct {
 	// BackupRef is the refs/backtrack-backup/<timestamp> prefix holding every
 	// branch the rewrite moved, as it was before (empty when no ref moved).

@@ -100,44 +100,67 @@ var worktreeOperations = []struct{ path, name string }{
 }
 
 // operationInProgress names a merge, cherry-pick, revert, rebase or bisect
-// waiting in this worktree that rewriting branch would interfere with: any of
-// them while branch is checked out here, and a rebase of branch (which runs
-// on a detached HEAD and moves branch when it finishes). It returns "" when
-// there is none.
-func (hr *HistoryRewriter) operationInProgress(branch, headBranch plumbing.ReferenceName) (string, error) {
-	if hr.repo.isBare() {
-		return "", nil
-	}
-	args := []string{"rev-parse"}
-	for _, op := range worktreeOperations {
-		args = append(args, "--git-path", op.path)
-	}
-	out, err := hr.gitOutput(hr.repo.path, args...)
-	if err != nil {
-		return "", fmt.Errorf("locate worktree state: %w", err)
-	}
-	paths := strings.Split(strings.TrimSpace(out), "\n")
-	for i, op := range worktreeOperations {
-		if i >= len(paths) {
-			break
-		}
-		path := paths[i]
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(hr.repo.path, path)
-		}
-		if _, err := os.Stat(path); err != nil {
-			continue
-		}
-		if branch == headBranch {
-			return op.name, nil
-		}
-		if op.name == "rebase" {
-			if headName, err := os.ReadFile(filepath.Join(path, "head-name")); err == nil && strings.TrimSpace(string(headName)) == branch.String() {
-				return op.name, nil
+// that rewriting branch would interfere with, and the worktree it waits in:
+// any of them in this worktree while branch is checked out here, and a rebase
+// or bisect of branch in any worktree (both run on a detached HEAD and return
+// to branch when they finish). It returns "" when there is none.
+func (hr *HistoryRewriter) operationInProgress(branch, headBranch plumbing.ReferenceName) (operation, worktree string) {
+	layout := hr.repo.layout
+	if branch == headBranch {
+		for _, op := range worktreeOperations {
+			if _, err := os.Stat(filepath.Join(layout.gitDir, op.path)); err == nil {
+				return op.name, "this worktree"
 			}
 		}
 	}
-	return "", nil
+	for _, dir := range layout.worktreeGitDirs() {
+		for _, state := range []string{"rebase-merge", "rebase-apply"} {
+			if readTrimmed(filepath.Join(dir, state, "head-name")) == branch.String() {
+				return "rebase", layout.describeWorktree(dir)
+			}
+		}
+		if readTrimmed(filepath.Join(dir, "BISECT_START")) == branch.Short() {
+			return "bisect", layout.describeWorktree(dir)
+		}
+	}
+	return "", ""
+}
+
+// worktreeGitDirs lists the git directory of every worktree: the common
+// directory for the main one, worktrees/<name> below it for linked ones.
+func (l repoLayout) worktreeGitDirs() []string {
+	dirs := []string{l.commonDir}
+	linked := filepath.Join(l.commonDir, "worktrees")
+	entries, _ := os.ReadDir(linked)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			dirs = append(dirs, filepath.Join(linked, entry.Name()))
+		}
+	}
+	return dirs
+}
+
+func (l repoLayout) describeWorktree(gitDir string) string {
+	switch {
+	case gitDir == l.gitDir:
+		return "this worktree"
+	case gitDir == l.commonDir:
+		return "the main worktree"
+	}
+	if link := readTrimmed(filepath.Join(gitDir, "gitdir")); link != "" {
+		return "worktree " + filepath.Dir(link)
+	}
+	return "worktree " + filepath.Base(gitDir)
+}
+
+// readTrimmed returns a small state file without surrounding whitespace, or
+// "" when it cannot be read.
+func readTrimmed(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
 
 // refUpdate moves one ref from Old to New. A zero New deletes the ref; a zero

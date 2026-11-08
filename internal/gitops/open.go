@@ -11,6 +11,7 @@ import (
 	"github.com/go-git/go-billy/v5/osfs"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/cache"
 	"github.com/go-git/go-git/v5/storage/filesystem"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
@@ -58,6 +59,23 @@ func locateRepository(path string) (repoLayout, error) {
 		layout.worktree = strings.TrimSpace(top)
 	}
 	return layout, nil
+}
+
+// shallowCommits returns the commits a shallow clone cut off below, or nil
+// for a complete repository.
+func (r *Repository) shallowCommits() (map[plumbing.Hash]bool, error) {
+	data, err := os.ReadFile(filepath.Join(r.layout.commonDir, "shallow"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read shallow clone boundary: %w", err)
+	}
+	shallow := make(map[plumbing.Hash]bool)
+	for _, line := range strings.Fields(string(data)) {
+		shallow[plumbing.NewHash(line)] = true
+	}
+	return shallow, nil
 }
 
 // open builds the go-git view of the repository from its layout.

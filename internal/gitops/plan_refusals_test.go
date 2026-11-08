@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
 )
@@ -63,6 +64,25 @@ func TestPlanRejectsMalformedAuthorIdentity(t *testing.T) {
 		if codes := planBranchCodes(t, dir, "refs/heads/main", change); codes != "invalid_author_identity" {
 			t.Fatalf("author %+v: codes = %q, want invalid_author_identity", author, codes)
 		}
+	}
+}
+
+// Git stores commit dates as seconds since 1970; earlier dates must be
+// refused instead of written as negative timestamps.
+func TestPlanRejectsDatesBefore1970(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "a")
+	head := plumbing.NewHash(rev(t, dir, "HEAD"))
+	early := time.Date(1969, 12, 31, 23, 59, 59, 0, time.UTC)
+	if codes := planBranchCodes(t, dir, "refs/heads/main", ForgeChange{OriginalHash: head, Operation: ForgeEdit, NewDate: &early}); codes != "invalid_author_date" {
+		t.Fatalf("author date 1969: codes = %q, want invalid_author_date", codes)
+	}
+	if codes := planBranchCodes(t, dir, "refs/heads/main", ForgeChange{OriginalHash: head, Operation: ForgeEdit, NewCommitterDate: &early}); codes != "invalid_committer_date" {
+		t.Fatalf("committer date 1969: codes = %q, want invalid_committer_date", codes)
+	}
+	epoch := time.Unix(0, 0)
+	if codes := planBranchCodes(t, dir, "refs/heads/main", ForgeChange{OriginalHash: head, Operation: ForgeEdit, NewDate: &epoch}); codes != "" {
+		t.Fatalf("the epoch itself: codes = %q, want none", codes)
 	}
 }
 
@@ -134,5 +154,64 @@ func TestPlanRefusesBranchBeingRebased(t *testing.T) {
 	}
 	if codes := planBranchCodes(t, dir, "refs/heads/other", edit); codes != "" {
 		t.Fatalf("rewriting a branch the rebase does not touch: codes = %q, want none", codes)
+	}
+}
+
+// Rebases and bisects run on a detached HEAD in whichever worktree started
+// them; the branch they return to must not move underneath them.
+func TestPlanRefusesBranchBusyInAnotherWorktree(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "a")
+	gitOutput(t, dir, "checkout", "-q", "-b", "feature")
+	commitFile(t, dir, "b.txt", "b\n", "b")
+	commitFile(t, dir, "c.txt", "c\n", "c")
+	commitFile(t, dir, "d.txt", "d\n", "d")
+	gitOutput(t, dir, "checkout", "-q", "main")
+	gitOutput(t, dir, "branch", "bisected", "feature")
+
+	rebasing := filepath.Join(t.TempDir(), "rebasing")
+	gitOutput(t, dir, "worktree", "add", "-q", rebasing, "feature")
+	if _, err := gitOutputErr(rebasing, "rebase", "-q", "--force-rebase", "--exec", "false", "HEAD~1"); err == nil {
+		t.Fatal("rebase with a failing exec unexpectedly finished")
+	}
+	bisecting := filepath.Join(t.TempDir(), "bisecting")
+	gitOutput(t, dir, "worktree", "add", "-q", bisecting, "bisected")
+	gitOutput(t, bisecting, "bisect", "start", "HEAD", "HEAD~3")
+
+	for _, branch := range []string{"feature", "bisected"} {
+		edit := ForgeChange{OriginalHash: plumbing.NewHash(rev(t, dir, branch)), Operation: ForgeEdit, NewMessage: "x"}
+		if codes := planBranchCodes(t, dir, plumbing.NewBranchReferenceName(branch), edit); codes != "operation_in_progress" {
+			t.Fatalf("%s: codes = %q, want operation_in_progress", branch, codes)
+		}
+	}
+	edit := ForgeChange{OriginalHash: plumbing.NewHash(rev(t, dir, "main")), Operation: ForgeEdit, NewMessage: "x"}
+	if codes := planBranchCodes(t, dir, "refs/heads/main", edit); codes != "" {
+		t.Fatalf("main is not involved: codes = %q, want none", codes)
+	}
+}
+
+// A shallow clone lacks the parents of its boundary commits, so those cannot
+// be rewritten; the commits above the boundary still can.
+func TestPlanRefusesShallowBoundaryCommits(t *testing.T) {
+	origin := initGitRepo(t)
+	commitFile(t, origin, "a.txt", "a\n", "a")
+	commitFile(t, origin, "b.txt", "b\n", "b")
+	commitFile(t, origin, "c.txt", "c\n", "c")
+	dir := t.TempDir()
+	gitOutput(t, dir, "clone", "-q", "--depth", "2", "file://"+origin, ".")
+
+	boundary := plumbing.NewHash(rev(t, dir, "HEAD~1"))
+	for _, op := range []ForgeOperation{ForgeEdit, ForgeDrop} {
+		change := ForgeChange{OriginalHash: boundary, Operation: op, NewMessage: "x"}
+		if codes := planBranchCodes(t, dir, "refs/heads/main", change); codes != "shallow_boundary" {
+			t.Fatalf("operation %v on the boundary: codes = %q, want shallow_boundary", op, codes)
+		}
+	}
+	apply(t, dir, ForgeChange{OriginalHash: plumbing.NewHash(rev(t, dir, "HEAD")), Operation: ForgeEdit, NewMessage: "c2"})
+	if out, err := gitOutputErr(dir, "fsck", "--no-progress"); err != nil {
+		t.Fatalf("fsck after rewriting above the boundary: %s: %v", out, err)
+	}
+	if subjects := strings.Join(strings.Fields(gitOutput(t, dir, "log", "--format=%s")), " "); subjects != "c2 b" {
+		t.Fatalf("log = %q, want c2 b", subjects)
 	}
 }

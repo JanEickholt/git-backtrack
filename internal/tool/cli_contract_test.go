@@ -124,6 +124,17 @@ func TestValidateRejectsPlanWithoutOperationsAndBrokenIdentities(t *testing.T) {
 			t.Fatalf("author %q: status %d errors %+v, want invalid_author_identity", name, status, response.Errors)
 		}
 	}
+
+	early := "1969-07-20T20:17:00Z"
+	for code, op := range map[string]PlanOperation{
+		"invalid_author_date":    {Op: "edit", Hash: headHash, AuthorDate: &early},
+		"invalid_committer_date": {Op: "edit", Hash: headHash, CommitterDate: &early},
+	} {
+		status, response := validateRaw(t, dir, Plan{Version: 1, Ref: "main", ExpectedHead: headHash, Operations: []PlanOperation{op}})
+		if status != 1 || len(response.Errors) != 1 || response.Errors[0].Code != code {
+			t.Fatalf("date before 1970: status %d errors %+v, want %s", status, response.Errors, code)
+		}
+	}
 }
 
 // restore keeps commits made after the rewrite unless forced, and reports an

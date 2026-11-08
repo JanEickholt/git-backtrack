@@ -357,11 +357,19 @@ func (m Model) buildForgeChange() (gitops.ForgeChange, error) {
 		return change, fmt.Errorf("invalid date or time: %w", err)
 	}
 	if !newDateTime.Equal(m.editingCommit.AuthorDate) {
+		if err := gitops.ValidateCommitDate(newDateTime); err != nil {
+			return change, fmt.Errorf("author date %w", err)
+		}
 		change.NewDate = &newDateTime
 	}
 	committerDate, err := parseCommitterDate(m.editFields[CommitterDate].Value())
 	if err != nil {
 		return change, err
+	}
+	if committerDate != nil {
+		if err := gitops.ValidateCommitDate(*committerDate); err != nil {
+			return change, fmt.Errorf("committer date %w", err)
+		}
 	}
 	change.NewCommitterDate = committerDate
 

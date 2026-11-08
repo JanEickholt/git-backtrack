@@ -627,7 +627,7 @@ func toolHelp() HelpResponse {
 			Operations:   "array, required, contains edit/drop/fold/smart_adjust/distribute operations; an empty array is a no-op plan",
 		},
 		OperationSchemas: []OperationSchema{
-			{Op: "edit", Required: []string{"op", "hash"}, Optional: []string{"author_name", "author_email", "author_date", "committer_date", "message"}, Description: "Edit metadata/message for one commit. author_name and author_email must be supplied together; they must be non-empty and free of <, >, line breaks and NUL bytes (invalid_author_identity), and surrounding whitespace is dropped. The committer name and email follow the new author only when the original commit was committed by its author; a commit someone else committed keeps its committer. Dates must be RFC3339. When author_date changes without committer_date, the committer date is set to author date plus a deterministic 60-150s offset derived from the original hash; an explicit committer_date overrides that."},
+			{Op: "edit", Required: []string{"op", "hash"}, Optional: []string{"author_name", "author_email", "author_date", "committer_date", "message"}, Description: "Edit metadata/message for one commit. author_name and author_email must be supplied together; they must be non-empty and free of <, >, line breaks and NUL bytes (invalid_author_identity), and surrounding whitespace is dropped. The committer name and email follow the new author only when the original commit was committed by its author; a commit someone else committed keeps its committer. Dates must be RFC3339 and not before 1970-01-01 (invalid_author_date, invalid_committer_date). When author_date changes without committer_date, the committer date is set to author date plus a deterministic 60-150s offset derived from the original hash; an explicit committer_date overrides that."},
 			{Op: "drop", Required: []string{"op", "hash"}, Description: "Drop one commit; every descendant is replayed without its change, including across merges. Dropping the root makes its child the new root. Dropping a merge commit removes everything it merged in (merge_dropped warning); a merge whose merged-in commits are all dropped disappears (merge_emptied warning)."},
 			{Op: "fold", Required: []string{"op", "hashes", "anchor"}, Description: "Fold multiple commits into one at the position of the oldest member. hashes must contain at least two non-merge commits on one line of history (each an ancestor of the next, merges in between are fine); anchor must be one of hashes and provides author/date/message metadata."},
 			{Op: "smart_adjust", Required: []string{"op", "hashes", "adjustment"}, Description: "Adjust selected commit author dates with the same weighted distribution as the TUI smart adjust field. adjustment accepts +10h, -30m, 1d, or compound values like 1h +30m."},
@@ -707,6 +707,7 @@ func toolHelp() HelpResponse {
 			"resolve_ref_failed",
 			"restore_failed",
 			"schedule_capacity_exceeded",
+			"shallow_boundary",
 			"signing_failed",
 			"smart_adjust_requires_multiple_commits",
 			"unknown_command",
@@ -733,7 +734,7 @@ func toolHelp() HelpResponse {
 		SafetyNotes: []string{
 			"apply refuses to run without --yes.",
 			"apply validates the plan, including a full in-memory replay, before rewriting history.",
-			"apply rewrites the plan's local branch; a detached HEAD, a non-branch ref, a branch checked out in another worktree, and a merge, cherry-pick, revert, rebase or bisect in progress on the branch (operation_in_progress) are refused.",
+			"apply rewrites the plan's local branch; a detached HEAD, a non-branch ref, a branch checked out in another worktree, a merge, cherry-pick, revert, rebase or bisect in progress on the branch in any worktree (operation_in_progress), and changes to the boundary commits of a shallow clone, whose parents are missing (shallow_boundary), are refused.",
 			"apply moves every ref in one atomic transaction (recorded in the reflog) that also records a backup: refs/backtrack-backup/<name>/<branch> holds each moved branch's old commit and refs/backtrack-rewritten/<name>/<branch> its new one. Either all branches move and the backup exists, or nothing changes.",
 			"restore only resets branches that still point where the rewrite left them unless --force is given, and saves the branches it moves as an undo backup first.",
 			"Replays never run git hooks and keep commit messages byte for byte.",

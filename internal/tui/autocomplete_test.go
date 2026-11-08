@@ -169,6 +169,8 @@ func TestHandleEditKeyRefusesInvalidInput(t *testing.T) {
 		{FieldName, "Bad <Name>", "contains <"},
 		{Email, "", "email is empty"},
 		{CommitterDate, "yesterday", "invalid committer date"},
+		{Date, "1969-12-30", "before 1970"},
+		{CommitterDate, "1969-12-30 12:00:00", "before 1970"},
 	} {
 		m := Model{
 			state:           ViewEdit,
