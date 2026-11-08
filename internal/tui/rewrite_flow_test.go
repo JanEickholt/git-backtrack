@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/go-git/go-git/v5/plumbing"
@@ -53,6 +54,37 @@ func TestTogglesDissolveFoldsTheyTouch(t *testing.T) {
 	}
 	if _, stale := m.editMap[a.Hash.String()]; stale {
 		t.Fatal("a still folds into a dissolved group")
+	}
+}
+
+// Editing a fold's anchor edits the folded commit; editing another member
+// still dissolves the fold.
+func TestEditingFoldAnchorKeepsTheFold(t *testing.T) {
+	commits := testCommits("a", "b")
+	for i := range commits {
+		commits[i].AuthorName, commits[i].AuthorEmail, commits[i].Message = "Jan", "jan@example.com", "old"
+		commits[i].AuthorDate = time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+	}
+	m := Model{keys: defaultKeyMap(), commits: commits, selectedCommits: map[string]bool{}, completeIdx: noCompletionIndex}
+	m.toggleCombineForCommits(commits, commits[0].Hash)
+	edit := func(m Model, index int, message string) Model {
+		m.state = ViewEdit
+		m.editingCommit = &m.commits[index]
+		m.initEditFields()
+		m.focusField = Date
+		m.messageField.SetValue(message)
+		updated, _ := m.handleEditKey(tea.KeyMsg{Type: tea.KeyEnter})
+		return updated.(Model)
+	}
+
+	m = edit(m, 0, "combined")
+	anchor := m.editMap[commits[0].Hash.String()]
+	if ops := foldOps(m); len(ops) != 2 || anchor == nil || anchor.Operation != gitops.ForgeCombine || anchor.NewMessage != "combined" {
+		t.Fatalf("after editing the anchor: ops %v anchor %+v, want the fold kept with the new message", ops, anchor)
+	}
+	m = edit(m, 1, "solo")
+	if ops := foldOps(m); len(ops) != 1 || ops["b"] != gitops.ForgeEdit {
+		t.Fatalf("after editing another member: %v, want the fold dissolved and b edited", ops)
 	}
 }
 

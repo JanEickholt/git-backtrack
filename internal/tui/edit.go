@@ -177,6 +177,17 @@ func (m Model) handleEditKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.editErr = ""
 		before := cloneForgeChanges(m.editQueue)
 		hashStr := change.OriginalHash.String()
+		if fold := m.editMap[hashStr]; fold != nil && fold.Operation == gitops.ForgeCombine && fold.CombineAnchor == change.OriginalHash {
+			// The folded commit takes its anchor's metadata, so editing the
+			// anchor edits the fold instead of dissolving it.
+			folded := *fold
+			folded.NewAuthor, folded.NewDate, folded.NewCommitterDate, folded.NewMessage = change.NewAuthor, change.NewDate, change.NewCommitterDate, change.NewMessage
+			m.setChange(folded)
+			m.recordUndoIfChanged(before)
+			m.state = ViewList
+			m.editingCommit = nil
+			return m, nil
+		}
 		// The edit replaces whatever was queued for this commit; a fold must
 		// not keep a member that no longer folds.
 		m.dissolveFolds([]string{hashStr})

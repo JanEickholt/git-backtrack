@@ -144,10 +144,16 @@ func (p *planResolver) fold(op PlanOperation) {
 	for i, hash := range hashes {
 		group[i] = plumbing.NewHash(hash)
 	}
+	anchorHash := plumbing.NewHash(anchor)
 	for _, member := range group {
-		p.changes = append(p.changes, gitops.ForgeChange{OriginalHash: member, Operation: gitops.ForgeCombine, CombineGroup: group, CombineAnchor: plumbing.NewHash(anchor)})
+		change := gitops.ForgeChange{OriginalHash: member, Operation: gitops.ForgeCombine, CombineGroup: group, CombineAnchor: anchorHash}
+		// The fold takes its metadata from the anchor's change.
+		if member == anchorHash && op.Message != nil {
+			change.NewMessage = *op.Message
+		}
+		p.changes = append(p.changes, change)
 	}
-	p.resolved = append(p.resolved, PlanOperation{Op: "fold", Hashes: hashes, Anchor: anchor})
+	p.resolved = append(p.resolved, PlanOperation{Op: "fold", Hashes: hashes, Anchor: anchor, Message: op.Message})
 }
 
 func (p *planResolver) smartAdjust(op PlanOperation) {

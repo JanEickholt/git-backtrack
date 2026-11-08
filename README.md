@@ -49,7 +49,7 @@ Changes are queued first and nothing is written until you apply them. Keys in th
 | --- | --- |
 | `e` | Edit the commit under the cursor: author name and email, author date and time, committer date (empty = automatic), message |
 | `d` | Drop the selected commits (again to keep them) |
-| `f` | Fold the selected commits into one, with the author, date and message of the selected commit under the cursor |
+| `f` | Fold the selected commits into one, with the author, date and message of the selected commit under the cursor (the anchor); `e` on the anchor then edits the folded commit, `e` on another member dissolves the fold |
 | `space` | Select commits for `d`, `f`, `b` and `X` |
 | `b` | Batch edit the selected commits: author, a time shift, message, a weighted time spread, or a smart adjust |
 | `T` | Fix a time anomaly (shown when the commit is dated before its parent or after its child) |
@@ -159,7 +159,7 @@ Hashes may be full 40-character hashes or unambiguous hex prefixes of at least 7
 
 - `edit` changes any of `author_name` + `author_email` (always together), `author_date`, `committer_date` (RFC3339) and `message`. Identities must be non-empty and free of `<`, `>`, line breaks and NUL bytes (`invalid_author_identity`); surrounding whitespace is dropped. The committer name and email follow the new author only when the commit was committed by its author; a commit someone else committed (a maintainer, a forge's web UI) keeps its committer. A replacement message is stored as given, with a trailing newline added.
 - `drop` removes a commit and replays every descendant without its change, merges included: a merge keeps its shape and its original conflict resolution, and only what changed underneath each side is carried in. Dropping the root makes its child the new root. Dropping a merge commit removes everything it merged in from the branch (the merged branch itself is untouched). A merge left with nothing to merge (one parent already contains the other) disappears.
-- `fold` combines its commits into one at the position of the oldest member, with the anchor's author, date and message. Members must be non-merge commits on one line of history (each an ancestor of the next), with any number of merges in between.
+- `fold` combines its commits into one at the position of the oldest member, with the anchor's author, dates and message; `anchor` defaults to the first hash listed, and a non-empty `message` replaces the message (to combine the members' messages, say). Members must be non-merge commits on one line of history (each an ancestor of the next), with any number of merges in between.
 - `smart_adjust` shifts author dates like the TUI smart adjust. Provide at least two commits in newest-first order and an `adjustment` such as `+10h`, `-30m`, `1d`, or `1h +30m`. The newest selected commit receives the full adjustment, the oldest stays fixed, and commits in between are weighted by size and subject type.
 - `distribute` spreads the selected commits over business days: `total_hours` of effort is split by commit weight and filled into working windows of `per_day_hours` (default 8, starting 09:00) over `days` days from `start_date` (default: the oldest selected commit's day), skipping weekends. It fails with `schedule_capacity_exceeded` when `total_hours` exceeds `days × per_day_hours`.
 

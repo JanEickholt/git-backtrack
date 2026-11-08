@@ -143,6 +143,28 @@ func TestValidateWarnsWhenFoldDateOvertakesChildren(t *testing.T) {
 	}
 }
 
+// A fold may carry its own message, and anchors on the first hash listed
+// when no anchor is given.
+func TestApplyFoldWithMessage(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFileDated(t, dir, "a.txt", "a\n", "a", "2024-01-01T09:00:00Z")
+	commitFileDated(t, dir, "b.txt", "b\n", "part one", "2024-01-02T09:00:00Z")
+	first := head(t, dir)
+	commitFileDated(t, dir, "c.txt", "c\n", "part two", "2024-01-03T09:00:00Z")
+	last := head(t, dir)
+
+	plan := writePlan(t, dir, Plan{Version: 1, Ref: "main", ExpectedHead: last, Operations: []PlanOperation{{Op: "fold", Hashes: []string{last[:7], first}, Message: stringPtr("parts one and two\n\n- part one\n- part two")}}})
+	if status, response, _ := runRaw(t, "apply", "--path", dir, "--plan", plan, "--yes"); status != 0 {
+		t.Fatalf("apply: %v", response)
+	}
+	if got := gitOutput(t, dir, "log", "-1", "--format=%B%n%ad", "--date=iso-strict"); got != "parts one and two\n\n- part one\n- part two\n\n2024-01-03T09:00:00Z\n" {
+		t.Fatalf("folded commit = %q, want the given message with the anchor's (first listed) date", got)
+	}
+	if subjects := strings.Join(strings.Fields(gitOutput(t, dir, "log", "--format=%s")), " "); subjects != "parts one and two a" {
+		t.Fatalf("log = %q", subjects)
+	}
+}
+
 // list must return topological order even when author dates were rewritten
 // out of order, with or without a limit.
 func TestListIsTopologicalWithOutOfOrderDates(t *testing.T) {
