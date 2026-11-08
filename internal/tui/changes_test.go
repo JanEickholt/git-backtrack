@@ -691,7 +691,7 @@ func TestRenderCleanCommitUsesSingleSpacing(t *testing.T) {
 	t.Cleanup(func() { time.Local = oldLocal })
 	time.Local = time.UTC
 
-	line := renderCleanCommit(commit, nil, foldDisplay{}, 120, false, "", 0, false, false, true)
+	line := renderCleanCommit(commit, nil, foldDisplay{}, rowLayout{width: 120, showLineDiffs: true})
 	if !strings.Contains(line, "1111111 Jan 2024-01-02 03:04 +8 -12 message") {
 		t.Fatalf("clean line has unexpected spacing: %q", line)
 	}
@@ -714,7 +714,7 @@ func TestRenderCleanCommitCanShowEmail(t *testing.T) {
 	t.Cleanup(func() { time.Local = oldLocal })
 	time.Local = time.UTC
 
-	line := renderCleanCommit(commit, nil, foldDisplay{}, 120, false, "", 0, false, true, true)
+	line := renderCleanCommit(commit, nil, foldDisplay{}, rowLayout{width: 120, showEmail: true, showLineDiffs: true})
 	if !strings.Contains(line, "Jan <jan@example.com>") {
 		t.Fatalf("clean line does not include email: %q", line)
 	}
@@ -735,7 +735,7 @@ func TestRenderCleanCommitCanHideLineDiffs(t *testing.T) {
 	t.Cleanup(func() { time.Local = oldLocal })
 	time.Local = time.UTC
 
-	line := renderCleanCommit(commit, nil, foldDisplay{}, 120, false, "", 0, false, false, false)
+	line := renderCleanCommit(commit, nil, foldDisplay{}, rowLayout{width: 120})
 	if strings.Contains(line, "+8") || strings.Contains(line, "-12") {
 		t.Fatalf("clean line should not include line diffs: %q", line)
 	}
@@ -982,7 +982,7 @@ func TestRenderCleanCommitShowsMultilinePrefix(t *testing.T) {
 	t.Cleanup(func() { time.Local = oldLocal })
 	time.Local = time.UTC
 
-	line := renderCleanCommit(commit, nil, foldDisplay{}, 120, false, "", 0, false, false, true)
+	line := renderCleanCommit(commit, nil, foldDisplay{}, rowLayout{width: 120, showLineDiffs: true})
 	if !strings.Contains(line, "[3] ") {
 		t.Fatalf("clean line missing multiline prefix: %q", line)
 	}
