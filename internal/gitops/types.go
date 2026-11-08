@@ -109,6 +109,18 @@ func (a AuthorInfo) Validate() error {
 	return nil
 }
 
+// ValidateMessage refuses a replacement message git cannot store: a NUL byte
+// ends the message for every git tool, and git refuses to commit a blank one.
+func ValidateMessage(message string) error {
+	if strings.ContainsRune(message, 0) {
+		return errors.New("message contains a NUL byte, which git cannot store")
+	}
+	if strings.TrimSpace(message) == "" {
+		return errors.New("message is blank")
+	}
+	return nil
+}
+
 // ValidateIdentityPart refuses a name or email that would break the commit
 // header it is written into.
 func ValidateIdentityPart(part string) error {

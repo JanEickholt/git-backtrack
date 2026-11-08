@@ -19,15 +19,16 @@ const (
 // changes the author date, the committer date derives from it plus a
 // deterministic 60–150s offset taken from the ORIGINAL commit hash — so
 // rewrites are reproducible and author/committer dates never come out
-// identical (uniform equality is itself a fingerprint). When the plan touches
-// neither date, the original author/committer divergence is preserved
-// untouched.
+// identical (uniform equality is itself a fingerprint). The derived date keeps
+// the original committer's time zone, which says where the committer was, not
+// when the change was authored. When the plan touches neither date, the
+// original author/committer divergence is preserved untouched.
 func ResolveCommitterWhen(original *object.Commit, change ForgeChange) time.Time {
 	if change.NewCommitterDate != nil {
 		return *change.NewCommitterDate
 	}
 	if change.NewDate != nil {
-		return divergeFromHash(*change.NewDate, original.Hash)
+		return divergeFromHash(*change.NewDate, original.Hash).In(original.Committer.When.Location())
 	}
 	return original.Committer.When
 }

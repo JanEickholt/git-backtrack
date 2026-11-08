@@ -282,3 +282,39 @@ func TestUserLogConfigDoesNotChangeParsedOutput(t *testing.T) {
 	gitOutput(t, dir, "config", "--unset", "log.showSignature")
 	assertAllSigned(t, dir, "HEAD")
 }
+
+// A signed commit rewritten while signing is off loses its signature; the plan
+// says so up front.
+func TestPlanReportsSignaturesRemovedWhenSigningIsOff(t *testing.T) {
+	fpr := setupTestGPG(t, "Test User <test@example.com>")
+	dir := initGitRepo(t)
+	gitOutput(t, dir, "config", "user.signingkey", fpr)
+	commitAs(t, dir, "a.txt", "test@example.com")
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("b\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitOutput(t, dir, "add", "b.txt")
+	gitOutput(t, dir, "commit", "-q", "-S", "-m", "signed")
+	signed := plumbing.NewHash(strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD")))
+	root := plumbing.NewHash(strings.TrimSpace(gitOutput(t, dir, "rev-parse", "HEAD~1")))
+
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	plan, err := NewHistoryRewriter(repo).Plan([]ForgeChange{{OriginalHash: root, NewMessage: "root"}})
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if len(plan.SignaturesRemoved) != 1 || plan.SignaturesRemoved[0] != signed {
+		t.Fatalf("signatures removed = %v, want the signed commit", plan.SignaturesRemoved)
+	}
+
+	gitOutput(t, dir, "config", "commit.gpgsign", "true")
+	if plan, err = NewHistoryRewriter(repo).Plan([]ForgeChange{{OriginalHash: root, NewMessage: "root"}}); err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if len(plan.SignaturesRemoved) != 0 {
+		t.Fatalf("signatures removed = %v although signing is on", plan.SignaturesRemoved)
+	}
+}

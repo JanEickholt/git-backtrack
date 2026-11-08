@@ -35,6 +35,19 @@ func TestResolveCommitterWhenAutoDiverges(t *testing.T) {
 	}
 }
 
+// The derived committer date stays in the committer's own time zone.
+func TestResolveCommitterWhenKeepsCommitterZone(t *testing.T) {
+	newAuthor := time.Date(2024, 5, 1, 10, 0, 0, 0, time.UTC)
+	hash := plumbing.NewHash("1234567890abcdef1234567890abcdef12345678")
+	berlin := time.FixedZone("", 2*60*60)
+	original := commitWithDates(hash, time.Time{}, time.Date(2020, 1, 1, 0, 0, 0, 0, berlin))
+
+	got := ResolveCommitterWhen(original, ForgeChange{OriginalHash: hash, NewDate: &newAuthor})
+	if zone := got.Format("-0700"); zone != "+0200" {
+		t.Fatalf("committer zone = %s, want the committer's +0200", zone)
+	}
+}
+
 // An explicit committer_date must win over the auto offset.
 func TestResolveCommitterWhenExplicitWins(t *testing.T) {
 	newAuthor := time.Date(2024, 5, 1, 10, 0, 0, 0, time.UTC)

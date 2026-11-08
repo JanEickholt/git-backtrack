@@ -252,6 +252,9 @@ func planWarningLines(plan *gitops.RewritePlan) []string {
 	for _, hash := range plan.EmptiedMerges {
 		lines = append(lines, fmt.Sprintf("merge %s disappears: everything it merged in is dropped or folded away", hash.String()[:7]))
 	}
+	for _, hash := range plan.SignaturesRemoved {
+		lines = append(lines, fmt.Sprintf("signed commit %s will be unsigned: signing is off (commit.gpgsign)", hash.String()[:7]))
+	}
 	for tag := range plan.TagsOnRewritten {
 		lines = append(lines, fmt.Sprintf("%s stays on the old history (tags never move)", strings.TrimPrefix(tag, "refs/tags/")))
 	}

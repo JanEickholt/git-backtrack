@@ -139,6 +139,7 @@ func toolHelp() HelpResponse {
 			"invalid_field",
 			"invalid_flag",
 			"invalid_hash",
+			"invalid_message",
 			"invalid_per_day_hours",
 			"invalid_start_date",
 			"invalid_total_hours",
@@ -166,6 +167,7 @@ func toolHelp() HelpResponse {
 			"smart_adjust_requires_multiple_commits",
 			"unknown_command",
 			"unknown_operation",
+			"unsupported_encoding",
 			"unsupported_plan_version",
 		},
 		WarningCodes: []string{
@@ -177,6 +179,7 @@ func toolHelp() HelpResponse {
 			"empty_edit",
 			"merge_dropped",
 			"merge_emptied",
+			"signature_removed",
 			"tag_not_moved",
 			"unsigned_commit",
 		},

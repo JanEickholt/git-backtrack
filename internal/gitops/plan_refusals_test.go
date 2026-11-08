@@ -215,3 +215,64 @@ func TestPlanRefusesShallowBoundaryCommits(t *testing.T) {
 		t.Fatalf("log = %q, want c2 b", subjects)
 	}
 }
+
+func TestPlanRejectsMessagesGitCannotStore(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "a")
+	head := plumbing.NewHash(rev(t, dir, "HEAD"))
+	for _, message := range []string{"nul\x00byte", " \n\t\n"} {
+		if codes := planBranchCodes(t, dir, "refs/heads/main", ForgeChange{OriginalHash: head, NewMessage: message}); codes != "invalid_message" {
+			t.Errorf("message %q: codes = %q, want invalid_message", message, codes)
+		}
+	}
+}
+
+// commitLatin1 commits a file with message and identities stored as
+// ISO-8859-1 bytes under an encoding header, like git with
+// i18n.commitEncoding set.
+func commitLatin1(t *testing.T, dir, encodingName string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "l.txt"), []byte("l\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitOutput(t, dir, "add", "l.txt")
+	cmd := exec.Command("git", "-C", dir, "-c", "i18n.commitEncoding="+encodingName, "commit", "-q", "-m", "caf\xe9")
+	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=Jos\xe9", "GIT_COMMITTER_NAME=Ren\xe9")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git commit: %s: %v", strings.TrimSpace(string(output)), err)
+	}
+}
+
+// Editing the author of a commit stored as ISO-8859-1 converts its other text
+// to UTF-8 instead of mixing two encodings under one header.
+func TestEditConvertsLegacyEncodedCommitToUTF8(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "a")
+	commitLatin1(t, dir, "ISO-8859-1")
+	head := plumbing.NewHash(rev(t, dir, "HEAD"))
+
+	apply(t, dir, ForgeChange{OriginalHash: head, NewAuthor: &AuthorInfo{Name: "Jos\u00e9 New", Email: "new@example.com"}})
+	raw := gitOutput(t, dir, "cat-file", "commit", "HEAD")
+	if strings.Contains(raw, "\nencoding ") {
+		t.Fatalf("encoding header kept:\n%s", raw)
+	}
+	for _, want := range []string{"author Jos\u00e9 New <new@example.com>", "committer Ren\u00e9 <", "\n\ncaf\u00e9\n"} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("commit lacks %q:\n%q", want, raw)
+		}
+	}
+}
+
+func TestPlanRefusesTextChangesInUnknownEncoding(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "a")
+	commitLatin1(t, dir, "x-unknown-charset")
+	head := plumbing.NewHash(rev(t, dir, "HEAD"))
+	if codes := planBranchCodes(t, dir, "refs/heads/main", ForgeChange{OriginalHash: head, NewMessage: "new"}); codes != "unsupported_encoding" {
+		t.Fatalf("codes = %q, want unsupported_encoding", codes)
+	}
+	date := time.Date(2024, 3, 1, 9, 0, 0, 0, time.UTC)
+	if codes := planBranchCodes(t, dir, "refs/heads/main", ForgeChange{OriginalHash: head, NewDate: &date}); codes != "" {
+		t.Fatalf("date-only change refused: %q", codes)
+	}
+}

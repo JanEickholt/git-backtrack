@@ -127,6 +127,10 @@ type RewritePlan struct {
 	// SkippedRefs lists other branches whose tip is rewritten but which stay
 	// on the old history.
 	SkippedRefs []SkippedRef
+	// SignaturesRemoved lists rewritten commits that are signed although
+	// their rewrite will not be: signing is off (commit.gpgsign) and the
+	// author has no per-email key.
+	SignaturesRemoved []plumbing.Hash
 
 	updates    []refUpdate
 	headBranch plumbing.ReferenceName // this checkout's branch, if any
@@ -260,6 +264,9 @@ func (hr *HistoryRewriter) PlanBranch(branch plumbing.ReferenceName, changes []F
 	if err := plan.refuseShallowBoundary(shallow); err != nil {
 		return nil, err
 	}
+	if err := hr.refuseUnconvertibleText(plan); err != nil {
+		return nil, err
+	}
 
 	plan.affected = affectedCommits(plan.graph, plan.changes)
 	for _, hash := range plan.graph.order {
@@ -275,6 +282,9 @@ func (hr *HistoryRewriter) PlanBranch(branch plumbing.ReferenceName, changes []F
 	}
 	plan.countDroppedMerges()
 	if err := hr.findTagsOnRewritten(plan); err != nil {
+		return nil, err
+	}
+	if err := hr.findRemovedSignatures(plan); err != nil {
 		return nil, err
 	}
 	if plan.updates, plan.SkippedRefs, err = hr.branchUpdates(plan, elsewhere); err != nil {
@@ -356,6 +366,12 @@ func normalizeChanges(changes []ForgeChange) (map[plumbing.Hash]ForgeChange, map
 		if change.NewAuthor != nil {
 			if err := change.NewAuthor.Validate(); err != nil {
 				errs = append(errs, &PlanError{Code: "invalid_author_identity", Hash: change.OriginalHash, Message: err.Error()})
+				continue
+			}
+		}
+		if change.NewMessage != "" {
+			if err := ValidateMessage(change.NewMessage); err != nil {
+				errs = append(errs, &PlanError{Code: "invalid_message", Hash: change.OriginalHash, Message: err.Error()})
 				continue
 			}
 		}
@@ -917,6 +933,11 @@ func newPlannedCommit(original, meta *object.Commit, change ForgeChange, hasChan
 		}
 	}
 	if hasChange {
+		if change.NewAuthor != nil || change.NewMessage != "" {
+			// The new text is UTF-8, so the text it joins becomes UTF-8 too,
+			// as in git rebase.
+			node.convertTextToUTF8()
+		}
 		if change.NewAuthor != nil {
 			// Like a mailmap entry: the committer is renamed too when the
 			// author committed the change themselves, and kept when someone
@@ -935,8 +956,6 @@ func newPlannedCommit(original, meta *object.Commit, change ForgeChange, hasChan
 		node.committer.When = ResolveCommitterWhen(meta, change)
 		if change.NewMessage != "" {
 			node.message = normalizeMessage(change.NewMessage)
-			// The replacement text arrives as UTF-8.
-			node.encoding = ""
 		}
 	}
 	return node

@@ -181,6 +181,9 @@ func rewriteWarnings(plan *gitops.RewritePlan) []Warning {
 	for _, tag := range tags {
 		warnings = append(warnings, Warning{Code: "tag_not_moved", Message: tag + " points at a rewritten commit and keeps pointing at the old history", Hash: strings.ToLower(plan.TagsOnRewritten[tag].String())})
 	}
+	for _, hash := range sortedHashes(plan.SignaturesRemoved) {
+		warnings = append(warnings, Warning{Code: "signature_removed", Message: "this commit is signed, but signing is off (commit.gpgsign) and its author has no per-email key, so its rewrite will be unsigned", Hash: strings.ToLower(hash.String())})
+	}
 	warnings = append(warnings, skippedRefWarnings(plan.SkippedRefs)...)
 	return warnings
 }
