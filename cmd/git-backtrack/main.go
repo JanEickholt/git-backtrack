@@ -127,185 +127,202 @@ func runAuth(args []string, stdout, stderr io.Writer) int {
 		printAuthUsage(stdout)
 		return 0
 	}
-
-	switch args[0] {
-	case "set":
-		fs := flag.NewFlagSet("auth set", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		path := fs.String("path", ".", "path to git repository")
-		email := fs.String("email", "", "email address to attach credentials to")
-		githubToken := fs.String("github-token", "", "GitHub auth token for the email")
-		gitlabToken := fs.String("gitlab-token", "", "GitLab auth token for the email")
-		gitlabHost := fs.String("gitlab-host", "", "host the GitLab token may be sent to (default gitlab.com); set it for a self-hosted GitLab")
-		gpgPrivateKey := fs.String("gpg-private-key", "", "GPG private key file for the email (copied into git config)")
-		gpgKey := fs.String("gpg-key", "", "GPG key id/fingerprint already in your keyring to sign this email's commits (nothing secret is stored)")
-		sshPrivateKey := fs.String("ssh-private-key", "", "SSH private key file for the email")
-		global := fs.Bool("global", true, "store in global git config (default)")
-		local := fs.Bool("local", false, "store in local repository config instead of global config")
-		if status, done := parseCommandLine(fs, args[1:], stderr, "every value needs its flag, e.g. --email EMAIL"); done {
-			return status
-		}
-		repo, err := gitops.Open(*path)
-		if err != nil {
-			fmt.Fprintf(stderr, "Error opening repository: %v\n", err)
-			return 1
-		}
-		useGlobal := *global && !*local
-		cfg := gitops.MailAuthConfig{Email: *email}
-		getExisting := repo.GetLocalMailAuthConfig
-		if useGlobal {
-			getExisting = repo.GetGlobalMailAuthConfig
-		}
-		if existing, err := getExisting(*email); err == nil {
-			cfg = *existing
-		}
-		cfg.Email = *email
-		provided := providedFlags(fs)
-		if provided["github-token"] {
-			cfg.GitHubToken = *githubToken
-		}
-		if provided["gitlab-token"] {
-			cfg.GitLabToken = *gitlabToken
-		}
-		if provided["gitlab-host"] {
-			cfg.GitLabHost = *gitlabHost
-		}
-		if provided["gpg-private-key"] && strings.TrimSpace(*gpgPrivateKey) == "" {
-			cfg.GPGPrivateKey = ""
-			cfg.GPGFingerprint = ""
-			cfg.GPGKeyID = ""
-			cfg.GPGKey = ""
-		}
-		if strings.TrimSpace(*gpgPrivateKey) != "" {
-			privateKey, fingerprint, keyID, err := gitops.ReadGPGPrivateKey(*gpgPrivateKey)
-			if err != nil {
-				fmt.Fprintf(stderr, "Error reading GPG private key: %v\n", err)
-				return 1
-			}
-			cfg.GPGPrivateKey = privateKey
-			cfg.GPGFingerprint = fingerprint
-			cfg.GPGKeyID = keyID
-			cfg.GPGKey = ""
-		}
-		if provided["gpg-key"] {
-			if provided["gpg-private-key"] && strings.TrimSpace(*gpgPrivateKey) != "" && strings.TrimSpace(*gpgKey) != "" {
-				fmt.Fprintln(stderr, "Error: use either --gpg-key or --gpg-private-key, not both")
-				return 2
-			}
-			cfg.GPGKey = strings.TrimSpace(*gpgKey)
-			if cfg.GPGKey != "" {
-				cfg.GPGPrivateKey = ""
-				cfg.GPGFingerprint = ""
-				cfg.GPGKeyID = ""
-				cfg.GPGPrivateKeyPath = ""
-			}
-		}
-		if provided["ssh-private-key"] && strings.TrimSpace(*sshPrivateKey) == "" {
-			cfg.SSHPrivateKey = ""
-		}
-		if strings.TrimSpace(*sshPrivateKey) != "" {
-			key, err := gitops.ReadSSHKey(*sshPrivateKey)
-			if err != nil {
-				fmt.Fprintf(stderr, "Error reading SSH private key: %v\n", err)
-				return 1
-			}
-			cfg.SSHPrivateKey = key
-		}
-		if err := repo.SetMailAuthConfig(cfg, useGlobal); err != nil {
-			fmt.Fprintf(stderr, "Error storing auth config: %v\n", err)
-			return 1
-		}
-		scope := "local"
-		if useGlobal {
-			scope = "global"
-		}
-		fmt.Fprintf(stdout, "stored %s auth config for %s\n", scope, strings.TrimSpace(*email))
-		fmt.Fprintln(stdout, "note: tokens are stored in plaintext and private keys base64-encoded, not encrypted, in git config; anyone who can read that config can recover them")
-		return 0
-
-	case "remove":
-		fs := flag.NewFlagSet("auth remove", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		path := fs.String("path", ".", "path to git repository")
-		email := fs.String("email", "", "email address whose credentials to delete")
-		global := fs.Bool("global", true, "remove from global git config (default)")
-		local := fs.Bool("local", false, "remove from local repository config instead of global config")
-		if status, done := parseCommandLine(fs, args[1:], stderr, "every value needs its flag, e.g. --email EMAIL"); done {
-			return status
-		}
-		repo, err := gitops.Open(*path)
-		if err != nil {
-			fmt.Fprintf(stderr, "Error opening repository: %v\n", err)
-			return 1
-		}
-		scope := "local"
-		if *global && !*local {
-			scope = "global"
-		}
-		removed, err := repo.RemoveMailAuthConfig(*email, scope == "global")
-		if err != nil {
-			fmt.Fprintf(stderr, "Error removing auth config: %v\n", err)
-			return 1
-		}
-		if !removed {
-			fmt.Fprintf(stderr, "no %s auth config for %s\n", scope, strings.TrimSpace(*email))
-			return 1
-		}
-		fmt.Fprintf(stdout, "removed %s auth config for %s\n", scope, strings.TrimSpace(*email))
-		return 0
-
-	case "get":
-		fs := flag.NewFlagSet("auth get", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		path := fs.String("path", ".", "path to git repository")
-		email := fs.String("email", "", "email address to read credentials for")
-		showTokens := fs.Bool("show-tokens", false, "print full token values (SECRET: prints plaintext tokens)")
-		if status, done := parseCommandLine(fs, args[1:], stderr, "every value needs its flag, e.g. --email EMAIL"); done {
-			return status
-		}
-		repo, err := gitops.Open(*path)
-		if err != nil {
-			fmt.Fprintf(stderr, "Error opening repository: %v\n", err)
-			return 1
-		}
-		warnShowTokens(stderr, *showTokens)
-		cfg, err := repo.GetMailAuthConfig(*email)
-		if err != nil {
-			fmt.Fprintf(stderr, "Error reading auth config: %v\n", err)
-			return 1
-		}
-		printMailAuth(stdout, *cfg, *showTokens)
-		return 0
-
-	case "list":
-		fs := flag.NewFlagSet("auth list", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		path := fs.String("path", ".", "path to git repository")
-		showTokens := fs.Bool("show-tokens", false, "print full token values (SECRET: prints plaintext tokens)")
-		if status, done := parseCommandLine(fs, args[1:], stderr, "every value needs its flag, e.g. --email EMAIL"); done {
-			return status
-		}
-		repo, err := gitops.Open(*path)
-		if err != nil {
-			fmt.Fprintf(stderr, "Error opening repository: %v\n", err)
-			return 1
-		}
-		warnShowTokens(stderr, *showTokens)
-		configs, err := repo.ListMailAuthConfigs()
-		if err != nil {
-			fmt.Fprintf(stderr, "Error listing auth configs: %v\n", err)
-			return 1
-		}
-		for _, cfg := range configs {
-			printMailAuth(stdout, cfg, *showTokens)
-		}
-		return 0
-
-	default:
+	commands := map[string]func([]string, io.Writer, io.Writer) int{
+		"set":    authSet,
+		"remove": authRemove,
+		"get":    authGet,
+		"list":   authList,
+	}
+	command, ok := commands[args[0]]
+	if !ok {
 		fmt.Fprintf(stderr, "unknown auth command: %s\n", args[0])
 		printAuthUsage(stderr)
 		return 2
 	}
+	return command(args[1:], stdout, stderr)
+}
+
+// authSet stores or updates the credentials of one email; flags left out
+// keep their stored values.
+func authSet(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("auth set", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	path := fs.String("path", ".", "path to git repository")
+	email := fs.String("email", "", "email address to attach credentials to")
+	githubToken := fs.String("github-token", "", "GitHub auth token for the email")
+	gitlabToken := fs.String("gitlab-token", "", "GitLab auth token for the email")
+	gitlabHost := fs.String("gitlab-host", "", "host the GitLab token may be sent to (default gitlab.com); set it for a self-hosted GitLab")
+	gpgPrivateKey := fs.String("gpg-private-key", "", "GPG private key file for the email (copied into git config)")
+	gpgKey := fs.String("gpg-key", "", "GPG key id/fingerprint already in your keyring to sign this email's commits (nothing secret is stored)")
+	sshPrivateKey := fs.String("ssh-private-key", "", "SSH private key file for the email")
+	global := fs.Bool("global", true, "store in global git config (default)")
+	local := fs.Bool("local", false, "store in local repository config instead of global config")
+	if status, done := parseCommandLine(fs, args, stderr, "every value needs its flag, e.g. --email EMAIL"); done {
+		return status
+	}
+	repo, err := gitops.Open(*path)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error opening repository: %v\n", err)
+		return 1
+	}
+	useGlobal := *global && !*local
+	cfg := gitops.MailAuthConfig{Email: *email}
+	getExisting := repo.GetLocalMailAuthConfig
+	if useGlobal {
+		getExisting = repo.GetGlobalMailAuthConfig
+	}
+	if existing, err := getExisting(*email); err == nil {
+		cfg = *existing
+	}
+	cfg.Email = *email
+	provided := providedFlags(fs)
+	if provided["github-token"] {
+		cfg.GitHubToken = *githubToken
+	}
+	if provided["gitlab-token"] {
+		cfg.GitLabToken = *gitlabToken
+	}
+	if provided["gitlab-host"] {
+		cfg.GitLabHost = *gitlabHost
+	}
+	if provided["gpg-private-key"] && strings.TrimSpace(*gpgPrivateKey) == "" {
+		cfg.GPGPrivateKey = ""
+		cfg.GPGFingerprint = ""
+		cfg.GPGKeyID = ""
+		cfg.GPGKey = ""
+	}
+	if strings.TrimSpace(*gpgPrivateKey) != "" {
+		privateKey, fingerprint, keyID, err := gitops.ReadGPGPrivateKey(*gpgPrivateKey)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error reading GPG private key: %v\n", err)
+			return 1
+		}
+		cfg.GPGPrivateKey = privateKey
+		cfg.GPGFingerprint = fingerprint
+		cfg.GPGKeyID = keyID
+		cfg.GPGKey = ""
+	}
+	if provided["gpg-key"] {
+		if provided["gpg-private-key"] && strings.TrimSpace(*gpgPrivateKey) != "" && strings.TrimSpace(*gpgKey) != "" {
+			fmt.Fprintln(stderr, "Error: use either --gpg-key or --gpg-private-key, not both")
+			return 2
+		}
+		cfg.GPGKey = strings.TrimSpace(*gpgKey)
+		if cfg.GPGKey != "" {
+			cfg.GPGPrivateKey = ""
+			cfg.GPGFingerprint = ""
+			cfg.GPGKeyID = ""
+			cfg.GPGPrivateKeyPath = ""
+		}
+	}
+	if provided["ssh-private-key"] && strings.TrimSpace(*sshPrivateKey) == "" {
+		cfg.SSHPrivateKey = ""
+	}
+	if strings.TrimSpace(*sshPrivateKey) != "" {
+		key, err := gitops.ReadSSHKey(*sshPrivateKey)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error reading SSH private key: %v\n", err)
+			return 1
+		}
+		cfg.SSHPrivateKey = key
+	}
+	if err := repo.SetMailAuthConfig(cfg, useGlobal); err != nil {
+		fmt.Fprintf(stderr, "Error storing auth config: %v\n", err)
+		return 1
+	}
+	scope := "local"
+	if useGlobal {
+		scope = "global"
+	}
+	fmt.Fprintf(stdout, "stored %s auth config for %s\n", scope, strings.TrimSpace(*email))
+	fmt.Fprintln(stdout, "note: tokens are stored in plaintext and private keys base64-encoded, not encrypted, in git config; anyone who can read that config can recover them")
+	return 0
+}
+
+// authRemove deletes every credential stored for one email in one scope.
+func authRemove(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("auth remove", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	path := fs.String("path", ".", "path to git repository")
+	email := fs.String("email", "", "email address whose credentials to delete")
+	global := fs.Bool("global", true, "remove from global git config (default)")
+	local := fs.Bool("local", false, "remove from local repository config instead of global config")
+	if status, done := parseCommandLine(fs, args, stderr, "every value needs its flag, e.g. --email EMAIL"); done {
+		return status
+	}
+	repo, err := gitops.Open(*path)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error opening repository: %v\n", err)
+		return 1
+	}
+	scope := "local"
+	if *global && !*local {
+		scope = "global"
+	}
+	removed, err := repo.RemoveMailAuthConfig(*email, scope == "global")
+	if err != nil {
+		fmt.Fprintf(stderr, "Error removing auth config: %v\n", err)
+		return 1
+	}
+	if !removed {
+		fmt.Fprintf(stderr, "no %s auth config for %s\n", scope, strings.TrimSpace(*email))
+		return 1
+	}
+	fmt.Fprintf(stdout, "removed %s auth config for %s\n", scope, strings.TrimSpace(*email))
+	return 0
+}
+
+// authGet prints the credentials stored for one email, tokens masked
+// unless --show-tokens is given.
+func authGet(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("auth get", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	path := fs.String("path", ".", "path to git repository")
+	email := fs.String("email", "", "email address to read credentials for")
+	showTokens := fs.Bool("show-tokens", false, "print full token values (SECRET: prints plaintext tokens)")
+	if status, done := parseCommandLine(fs, args, stderr, "every value needs its flag, e.g. --email EMAIL"); done {
+		return status
+	}
+	repo, err := gitops.Open(*path)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error opening repository: %v\n", err)
+		return 1
+	}
+	warnShowTokens(stderr, *showTokens)
+	cfg, err := repo.GetMailAuthConfig(*email)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error reading auth config: %v\n", err)
+		return 1
+	}
+	printMailAuth(stdout, *cfg, *showTokens)
+	return 0
+}
+
+// authList prints every stored email's credentials, tokens masked unless
+// --show-tokens is given.
+func authList(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("auth list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	path := fs.String("path", ".", "path to git repository")
+	showTokens := fs.Bool("show-tokens", false, "print full token values (SECRET: prints plaintext tokens)")
+	if status, done := parseCommandLine(fs, args, stderr, "every value needs its flag, e.g. --email EMAIL"); done {
+		return status
+	}
+	repo, err := gitops.Open(*path)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error opening repository: %v\n", err)
+		return 1
+	}
+	warnShowTokens(stderr, *showTokens)
+	configs, err := repo.ListMailAuthConfigs()
+	if err != nil {
+		fmt.Fprintf(stderr, "Error listing auth configs: %v\n", err)
+		return 1
+	}
+	for _, cfg := range configs {
+		printMailAuth(stdout, cfg, *showTokens)
+	}
+	return 0
 }
 
 // parseCommandLine parses args into fs. done reports that the invocation is
