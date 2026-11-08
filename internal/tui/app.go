@@ -1067,8 +1067,13 @@ func (m Model) handleAuthSettingsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			cfg.Email = email
 			cfg.GitHubToken = m.authFields[1].Value()
 			cfg.GitLabToken = m.authFields[2].Value()
+			// A key field left as it was keeps the configured key, including
+			// one imported or picked from the keyring with `auth set`, which
+			// the field cannot show; only an edited or cleared path changes it.
 			gpgPath := strings.TrimSpace(m.authFields[3].Value())
-			if gpgPath != "" {
+			switch {
+			case gpgPath == strings.TrimSpace(cfg.GPGPrivateKeyPath):
+			case gpgPath != "":
 				privateKey, fingerprint, keyID, err := gitops.ReadGPGPrivateKey(gpgPath)
 				if err != nil {
 					m.err = err
@@ -1079,15 +1084,16 @@ func (m Model) handleAuthSettingsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				cfg.GPGKeyID = keyID
 				cfg.GPGKey = ""
 				cfg.GPGPrivateKeyPath = gpgPath
-			} else {
+			default:
 				cfg.GPGPrivateKey = ""
 				cfg.GPGFingerprint = ""
 				cfg.GPGKeyID = ""
-				cfg.GPGKey = ""
 				cfg.GPGPrivateKeyPath = ""
 			}
 			sshPath := strings.TrimSpace(m.authFields[4].Value())
-			if sshPath != "" {
+			switch {
+			case sshPath == strings.TrimSpace(cfg.SSHPrivateKeyPath):
+			case sshPath != "":
 				key, err := gitops.ReadSSHKey(sshPath)
 				if err != nil {
 					m.err = err
@@ -1095,7 +1101,7 @@ func (m Model) handleAuthSettingsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				}
 				cfg.SSHPrivateKey = key
 				cfg.SSHPrivateKeyPath = sshPath
-			} else {
+			default:
 				cfg.SSHPrivateKey = ""
 				cfg.SSHPrivateKeyPath = ""
 			}
