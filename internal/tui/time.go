@@ -130,21 +130,14 @@ func effectiveCommitDate(commit gitops.CommitInfo, editMap map[string]*gitops.Fo
 	return commit.AuthorDate
 }
 
-func hasTimeAnomaly(commit gitops.CommitInfo, allCommits []gitops.CommitInfo, editMap map[string]*gitops.ForgeChange) bool {
-	hashToCommit := make(map[string]gitops.CommitInfo)
-	for _, c := range allCommits {
-		hashToCommit[c.Hash.String()] = c
-	}
-
-	localLoc := time.Local
-	commitDate := effectiveCommitDate(commit, editMap).In(localLoc)
-
-	for _, parentHash := range commit.Parents {
-		if parent, ok := hashToCommit[parentHash.String()]; ok {
-			parentDate := effectiveCommitDate(parent, editMap).In(localLoc)
-			if commitDate.Before(parentDate) {
-				return true
-			}
+// hasTimeAnomaly reports whether commit's author date, with queued edits,
+// is earlier than one of its parents'.
+func (m Model) hasTimeAnomaly(commit gitops.CommitInfo) bool {
+	date := effectiveCommitDate(commit, m.editMap)
+	for _, parent := range commit.Parents {
+		i, ok := m.commitIndex[parent]
+		if ok && i < len(m.commits) && m.commits[i].Hash == parent && date.Before(effectiveCommitDate(m.commits[i], m.editMap)) {
+			return true
 		}
 	}
 	return false

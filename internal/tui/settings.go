@@ -298,7 +298,7 @@ func (m *Model) ensureGraphLoaded() error {
 		return err
 	}
 	preserveLineStats(commits, m.commits)
-	m.commits = commits
+	m.setCommits(commits)
 	m.authorHistory = commits
 	m.graph = graph
 	m.list.SetItems(commitListItems(commits))

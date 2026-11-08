@@ -111,7 +111,7 @@ func (m Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		idx := m.list.Index()
-		if idx < 0 || idx >= len(m.commits) || !hasTimeAnomaly(m.commits[idx], m.commits, m.editMap) {
+		if idx < 0 || idx >= len(m.commits) || !m.hasTimeAnomaly(m.commits[idx]) {
 			return m, nil
 		}
 		selected := descendantSelection(m.commits, m.commits[idx].Hash.String())
@@ -214,12 +214,10 @@ func (m *Model) jumpToParent() {
 		return
 	}
 	for _, parent := range m.commits[idx].Parents {
-		for parentIndex, commit := range m.commits {
-			if commit.Hash == parent {
-				m.list.Select(parentIndex)
-				m.updateListScrollOffset(m.visibleListRows())
-				return
-			}
+		if parentIndex, ok := m.commitIndex[parent]; ok && parentIndex < len(m.commits) && m.commits[parentIndex].Hash == parent {
+			m.list.Select(parentIndex)
+			m.updateListScrollOffset(m.visibleListRows())
+			return
 		}
 	}
 }
@@ -389,7 +387,7 @@ func (m Model) rowWidth() int {
 // commitRowLayout lays out a commit row width characters wide, with the
 // markers of the commit's queued change and time warning.
 func (m Model) commitRowLayout(commit gitops.CommitInfo, highlight bool, width int) rowLayout {
-	suffix, suffixWidth := renderCommitSuffix(m.editMap[commit.Hash.String()], hasTimeAnomaly(commit, m.commits, m.editMap), highlight)
+	suffix, suffixWidth := renderCommitSuffix(m.editMap[commit.Hash.String()], m.hasTimeAnomaly(commit), highlight)
 	return rowLayout{width: width, highlight: highlight, suffix: suffix, suffixWidth: suffixWidth, showTimezone: m.options.ShowTimezone, showEmail: m.options.ShowEmail, showLineDiffs: m.options.showsLineDiffs()}
 }
 
@@ -416,7 +414,7 @@ func (m Model) renderListFooter(selectedCount int) string {
 			footerAction{key: "b", label: "batch"},
 		)
 	}
-	if idx := m.list.Index(); idx >= 0 && idx < len(m.commits) && hasTimeAnomaly(m.commits[idx], m.commits, m.editMap) {
+	if idx := m.list.Index(); idx >= 0 && idx < len(m.commits) && m.hasTimeAnomaly(m.commits[idx]) {
 		actions = append(actions, footerAction{key: "T", label: "fix time"})
 	}
 	actions = append(actions, footerAction{key: "X", label: "shorten"})

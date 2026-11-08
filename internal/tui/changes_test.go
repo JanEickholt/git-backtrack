@@ -102,12 +102,12 @@ func TestHandleListKeyParentJumpsToFirstVisibleParent(t *testing.T) {
 		items[i] = commitItem{commit: commits[i]}
 	}
 	m := Model{
-		commits: commits,
 		list:    list.New(items, commitDelegate{}, 80, 20),
 		height:  3,
 		keys:    defaultKeyMap(),
 		options: Options{PlainView: true},
 	}
+	m.setCommits(commits)
 
 	updated, _ := m.handleListKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
 	m = updated.(Model)
@@ -128,7 +128,6 @@ func TestHandleListKeyParentJumpsWithGraphScroll(t *testing.T) {
 		items[i] = commitItem{commit: commits[i]}
 	}
 	m := Model{
-		commits: commits,
 		graph: &gitops.Graph{Rows: []gitops.GraphRow{
 			{IsCommit: true, CommitIndex: 0},
 			{},
@@ -139,6 +138,7 @@ func TestHandleListKeyParentJumpsWithGraphScroll(t *testing.T) {
 		height: 3,
 		keys:   defaultKeyMap(),
 	}
+	m.setCommits(commits)
 
 	updated, _ := m.handleListKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
 	m = updated.(Model)
@@ -192,12 +192,12 @@ func TestHandleListKeyTimingFixSelectsDescendantsAndPrefillsBatch(t *testing.T) 
 		items[i] = commitItem{commit: commits[i]}
 	}
 	m := Model{
-		commits:         commits,
 		list:            list.New(items, commitDelegate{}, 80, 20),
 		keys:            defaultKeyMap(),
 		editMap:         make(map[string]*gitops.ForgeChange),
 		selectedCommits: make(map[string]bool),
 	}
+	m.setCommits(commits)
 	m.list.Select(1)
 
 	updated, _ := m.handleListKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'T'}})

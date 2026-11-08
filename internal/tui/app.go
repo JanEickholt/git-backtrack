@@ -32,6 +32,7 @@ type Model struct {
 	state           ViewState
 	repo            *gitops.Repository
 	commits         []gitops.CommitInfo
+	commitIndex     map[plumbing.Hash]int // position in commits; set with setCommits
 	authorHistory   []gitops.CommitInfo
 	graph           *gitops.Graph
 	editQueue       []gitops.ForgeChange
@@ -166,10 +167,9 @@ func NewModelWithOptions(repo *gitops.Repository, options Options) Model {
 	bl.SetFilteringEnabled(false)
 	bl.Styles.Title = titleStyle
 
-	return Model{
+	m := Model{
 		state:           ViewList,
 		repo:            repo,
-		commits:         commits,
 		authorHistory:   commits,
 		graph:           graph,
 		editQueue:       make([]gitops.ForgeChange, 0),
@@ -181,6 +181,18 @@ func NewModelWithOptions(repo *gitops.Repository, options Options) Model {
 		list:            l,
 		currentBranch:   currentBranch,
 		branchList:      bl,
+	}
+	m.setCommits(commits)
+	return m
+}
+
+// setCommits replaces the listed commits and the index that row rendering
+// looks parents up in.
+func (m *Model) setCommits(commits []gitops.CommitInfo) {
+	m.commits = commits
+	m.commitIndex = make(map[plumbing.Hash]int, len(commits))
+	for i, commit := range commits {
+		m.commitIndex[commit.Hash] = i
 	}
 }
 
@@ -327,7 +339,7 @@ func (m *Model) refresh() tea.Cmd {
 		return nil
 	}
 	preserveLineStats(commits, m.commits)
-	m.commits = commits
+	m.setCommits(commits)
 	m.authorHistory = commits
 	m.graph = graph
 	m.editQueue = make([]gitops.ForgeChange, 0)
