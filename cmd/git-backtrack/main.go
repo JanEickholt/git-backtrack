@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -160,6 +161,11 @@ func authSet(args []string, stdout, stderr io.Writer) int {
 	if status, done := parseCommandLine(fs, args, stderr, "every value needs its flag, e.g. --email EMAIL"); done {
 		return status
 	}
+	provided := providedFlags(fs)
+	if !slices.ContainsFunc([]string{"github-token", "gitlab-token", "gitlab-host", "gpg-key", "gpg-private-key", "ssh-private-key"}, func(name string) bool { return provided[name] }) {
+		fmt.Fprintln(stderr, "Error: nothing to store; pass --github-token, --gitlab-token, --gitlab-host, --gpg-key, --gpg-private-key or --ssh-private-key")
+		return 2
+	}
 	repo, err := gitops.Open(*path)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error opening repository: %v\n", err)
@@ -175,7 +181,6 @@ func authSet(args []string, stdout, stderr io.Writer) int {
 		cfg = *existing
 	}
 	cfg.Email = *email
-	provided := providedFlags(fs)
 	if provided["github-token"] {
 		cfg.GitHubToken = *githubToken
 	}
@@ -235,7 +240,9 @@ func authSet(args []string, stdout, stderr io.Writer) int {
 		scope = "global"
 	}
 	fmt.Fprintf(stdout, "stored %s auth config for %s\n", scope, strings.TrimSpace(*email))
-	fmt.Fprintln(stdout, "note: tokens are stored in plaintext and private keys base64-encoded, not encrypted, in git config; anyone who can read that config can recover them")
+	if cfg.GitHubToken != "" || cfg.GitLabToken != "" || cfg.GPGPrivateKey != "" || cfg.SSHPrivateKey != "" {
+		fmt.Fprintln(stdout, "note: tokens are stored in plaintext and private keys base64-encoded, not encrypted, in git config; anyone who can read that config can recover them")
+	}
 	return 0
 }
 
@@ -384,7 +391,7 @@ func printMailAuth(out io.Writer, cfg gitops.MailAuthConfig, showTokens bool) {
 	if cfg.GitLabHost != "" {
 		fmt.Fprintf(out, "  gitlab-host: %s\n", cfg.GitLabHost)
 	}
-	fmt.Fprintf(out, "  gpg-fingerprint: %s\n", valueOrUnset(gpgStatus(cfg)))
+	fmt.Fprintf(out, "  gpg-key: %s\n", valueOrUnset(gpgStatus(cfg)))
 	fmt.Fprintf(out, "  ssh-private-key: %s\n", sshStatus(cfg))
 }
 

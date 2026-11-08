@@ -66,6 +66,7 @@ func TestRunExitStatuses(t *testing.T) {
 		{[]string{"list", "--path", dir, "--compact"}, 0, `"subject":"first"`, ""},
 		{[]string{"auth", "frobnicate"}, 2, "", "unknown auth command"},
 		{[]string{"auth", "set", "--path", dir, "--local", "--email", "a@example.com", "ghp_forgotflag"}, 2, "", `unexpected argument "ghp_forgotflag"`},
+		{[]string{"auth", "set", "--path", dir, "--local", "--email", "a@example.com"}, 2, "", "nothing to store"},
 		{[]string{"auth", "get", "-h"}, 0, "", "-show-tokens"},
 	} {
 		status, stdout, stderr := runMain(tc.args...)

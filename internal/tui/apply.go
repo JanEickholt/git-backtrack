@@ -167,7 +167,11 @@ func (m Model) renderConfirmView() string {
 
 	b.WriteString(titleStyle.Render("Confirm Changes"))
 	b.WriteString("\n\n")
-	b.WriteString(fmt.Sprintf("About to rewrite %d commits:\n\n", len(m.editQueue)))
+	noun := "changes"
+	if len(m.editQueue) == 1 {
+		noun = "change"
+	}
+	b.WriteString(fmt.Sprintf("About to apply %d queued %s:\n\n", len(m.editQueue), noun))
 
 	for _, change := range m.editQueue {
 		if change.Operation == gitops.ForgeCombine {
