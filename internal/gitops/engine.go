@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -927,6 +928,26 @@ func newPlannedCommit(original, meta *object.Commit, change ForgeChange, hasChan
 	return node
 }
 
+// keepsMergeTag reports whether a merge's mergetag header still holds for the
+// new parents. The header embeds the signed tags that were merged, so it stays
+// true while every tagged commit is still a parent, even when another parent
+// was rewritten, and turns false once a tagged commit was replaced.
+func keepsMergeTag(mergeTag string, parents []plumbing.Hash) bool {
+	tagged := false
+	lines := strings.Split(mergeTag, "\n")
+	for i := 0; i+1 < len(lines); i++ {
+		// Every embedded tag starts with its object line, then its type.
+		if !strings.HasPrefix(lines[i], "object ") || !strings.HasPrefix(lines[i+1], "type ") {
+			continue
+		}
+		if !slices.Contains(parents, plumbing.NewHash(strings.TrimPrefix(lines[i], "object "))) {
+			return false
+		}
+		tagged = true
+	}
+	return tagged
+}
+
 // normalizeMessage gives a replacement message git's trailing newline, so the
 // same plan yields the same bytes whatever produced the message.
 func normalizeMessage(message string) string {
@@ -975,9 +996,7 @@ func (hr *HistoryRewriter) materialize(plan *RewritePlan, signer *commitSigner, 
 			Encoding:     node.encoding,
 			ExtraHeaders: node.extra,
 		}
-		// A mergetag embeds the signed tag of a parent; it only stays valid
-		// while that parent is the same commit.
-		if sameParents {
+		if sameParents || keepsMergeTag(node.mergeTag, parents) {
 			commit.MergeTag = node.mergeTag
 		}
 		if node.tree == emptyTreeHash {
