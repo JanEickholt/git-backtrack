@@ -185,11 +185,14 @@ func (hr *HistoryRewriter) PlanRestore(backupPrefix string, force bool) (*Restor
 		branch := plumbing.ReferenceName("refs/heads/" + short)
 		current := tips[branch]
 		left, recorded := rewritten[short]
+		operation, worktree := hr.operationInProgress(branch, plan.headBranch)
 		switch {
 		case current == target:
 			plan.Current = append(plan.Current, branch.String())
 		case elsewhere[branch] != "":
 			plan.Skipped = append(plan.Skipped, SkippedRef{Ref: branch.String(), Reason: "checked out in worktree " + elsewhere[branch]})
+		case operation != "":
+			plan.Skipped = append(plan.Skipped, SkippedRef{Ref: branch.String(), Reason: "a " + operation + " is in progress in " + worktree + "; finish or abort it first"})
 		case len(rewritten) > 0 && !force && current.IsZero():
 			plan.Skipped = append(plan.Skipped, SkippedRef{Ref: branch.String(), Reason: "was deleted after the backup; restore with force to recreate it"})
 		case len(rewritten) > 0 && !force && (!recorded || current != left):

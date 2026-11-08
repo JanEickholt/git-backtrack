@@ -1,6 +1,8 @@
 package gitops
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -159,5 +161,41 @@ func TestUniqueBackupPrefixNeverReusesAName(t *testing.T) {
 	}
 	if first == second {
 		t.Fatalf("second backup reuses %s", first)
+	}
+}
+
+// Like apply, restore leaves a branch alone while a rebase of it waits for
+// the user, even with force: moving it would break the rebase.
+func TestRestoreSkipsBranchWithRebaseInProgress(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "a")
+	commitFile(t, dir, "b.txt", "b\n", "b")
+	drop := rev(t, dir, "HEAD")
+	commitFile(t, dir, "c.txt", "c\n", "c")
+
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	rewriter := NewHistoryRewriter(repo)
+	result := dropCommit(t, rewriter, drop)
+	rewritten := rev(t, dir, "main")
+	gitOutput(t, dir, "checkout", "-q", "--detach")
+	if err := os.MkdirAll(filepath.Join(dir, ".git", "rebase-merge"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git", "rebase-merge", "head-name"), []byte("refs/heads/main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := rewriter.PlanRestore(result.BackupRef, true)
+	if err != nil {
+		t.Fatalf("plan restore: %v", err)
+	}
+	if len(plan.Moves) != 0 || len(plan.Skipped) != 1 || !strings.Contains(plan.Skipped[0].Reason, "rebase is in progress") {
+		t.Fatalf("plan = moves %+v skipped %+v, want main skipped for the rebase", plan.Moves, plan.Skipped)
+	}
+	if got := rev(t, dir, "main"); got != rewritten {
+		t.Fatalf("main moved to %s", got)
 	}
 }
