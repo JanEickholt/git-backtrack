@@ -1,8 +1,11 @@
 # git-backtrack
 
-`git-backtrack` is an interactive history editor for local Git branches. It can edit commit metadata, drop commits, and fold commits together using a guarded replay workflow that creates backups before rewriting history. Drops and folds work anywhere in the history: before, beside and across merge commits, and on the root commit.
+`git-backtrack` is a history editor for local Git branches, with an interactive TUI and a JSON command interface for scripts and agents. It edits commit metadata (author, dates, message), drops commits, folds commits together, spreads or shifts commit dates, and restores backups, using a guarded workflow: the whole new history is planned and checked first, then every ref moves in one atomic transaction that also records a backup. Drops and folds work anywhere in the history: before, beside and across merge commits, and on the root commit.
 
-Requires git 2.45 or newer for drops and folds (they replay history with `git merge-tree`); edits alone work with older versions.
+Requirements and supported repositories:
+
+- git 2.45 or newer for drops and folds (they replay history with `git merge-tree` on trees); edits alone work with older versions.
+- Normal repositories, linked worktrees, sparse checkouts and bare repositories. Repositories using the reftable ref format or SHA-256 object names cannot be opened (the go-git library does not read them); the error says so.
 
 ## Install
 
@@ -19,67 +22,86 @@ go build -o git-backtrack ./cmd/git-backtrack
 ./git-backtrack
 ```
 
-## Usage
+## TUI
 
-Start the TUI in the current repository:
+Start the TUI in the current repository, or open another one:
 
 ```sh
 git-backtrack
-```
-
-Open a different repository:
-
-```sh
 git-backtrack --path /path/to/repo
 ```
 
-The default view is clean and compact. Optional display flags are available when launching the TUI:
+The default view is clean and compact. Optional display flags:
 
 ```sh
 git-backtrack --graph
-git-backtrack --graph --graph-order author-date
+git-backtrack --graph --graph-order author-date   # topo, date, author-date or first-parent
 git-backtrack --plain
 git-backtrack --timezone
 git-backtrack --email
 git-backtrack --line-diffs
 ```
 
-Graph order can be `topo`, `date`, `author-date`, or `first-parent`.
+Changes are queued first and nothing is written until you apply them. Keys in the commit list:
 
-Inside the TUI, press `s` to toggle display settings at runtime.
+| Key | Action |
+| --- | --- |
+| `e` | Edit the commit under the cursor: author name and email, date, time, message |
+| `d` | Drop the selected commits (again to keep them) |
+| `f` | Fold the selected commits into one, with the author, date and message of the selected commit under the cursor |
+| `space` | Select commits for `d`, `f`, `b` and `X` |
+| `b` | Batch edit the selected commits: author, a time shift, message, a weighted time spread, or a smart adjust |
+| `T` | Fix a time anomaly (shown when the commit is dated before its parent or after its child) |
+| `X` | Shorten the messages of the selected commits to their first line |
+| `c` | Clear the queued change of the commit under the cursor |
+| `u`, `ctrl+z` | Undo the last change to the queue |
+| `p` | Jump to the parent commit |
+| `B` / `s` / `r` | Switch branch / settings (display options, per-email auth keys) / refresh |
+| `R` | Restore a backup |
+| `a` | Review and apply the queued changes |
+| `q` | Quit |
+
+The edit screen refuses input it cannot save as typed (an unparsable date, an identity with `<`, `>` or line breaks, an empty email) and says why, instead of silently dropping it. Applying (`a`) opens a confirm screen with the planned rewrite: how many commits get new hashes, replay conflicts, refused folds, dropped merges, and tags or branches left behind. `enter` applies it.
+
+The result screen lists the stored accounts with a GitHub or GitLab token: `↑`/`↓` picks one, `enter` pushes the rewritten branch with a lease (it only replaces the remote branch while that still points where this repository last saw it), `F` force-pushes without that check, and `R` restores a backup.
+
+Restoring (`R`) lists the backups, then shows every branch the chosen backup would move or keep, and only acts on a second `enter`.
 
 ## Per-email auth and signing
 
-Store GitHub/GitLab tokens and a GPG private signing key per author email in Git config:
+Store GitHub/GitLab tokens and a signing key per author email in Git config:
 
 ```sh
 git-backtrack auth set --email alice@example.com --github-token ghp_xxx --gitlab-token glpat_xxx --gpg-private-key ~/.gnupg/alice.asc
-git-backtrack auth set --email work@example.com --gpg-private-key ~/work.asc --local
-git-backtrack auth set --email me@uni.example --gpg-key 7C9E9A32A8D5C439   # key already in your gpg keyring
+git-backtrack auth set --email me@uni.example --gpg-key 7C9E9A32A8D5C439           # key already in your gpg keyring
+git-backtrack auth set --email work@example.com --gitlab-token glpat_xxx --gitlab-host git.example.com --local
+git-backtrack auth set --email bot@example.com --ssh-private-key ~/.ssh/bot_signing # sign with an SSH key
 git-backtrack auth list
 git-backtrack auth get --email alice@example.com --show-tokens   # prints secrets in plaintext
 git-backtrack auth remove --email alice@example.com             # delete the whole entry (add --local for repo scope)
 ```
 
-Global Git config is used by default (`--global` is accepted for compatibility). Add `--local` to store entries only in the current repository. The TUI Settings screen also includes an Auth keys submenu for editing GitHub token, GitLab token, and importing a GPG private key per email. The key material is stored encoded, not encrypted, in Git config — anyone who can read this machine's Git config can recover it, so treat these entries as secrets and never commit them. `auth set` prints this warning on every store; auth output shows only the derived fingerprint/status otherwise. During rewrites, a configured per-email GPG private key overrides the default `user.signingkey` when signing commits for that email.
+Global Git config is used by default; add `--local` to store an entry only in the current repository. The TUI settings screen has an Auth keys submenu for the same entries; saving it leaves keys it cannot display (a keyring key id, a key imported with `auth set`) untouched.
 
-`--gpg-key KEYID` maps an email to a key that already lives in your gpg keyring and stores only the id, so prefer it over `--gpg-private-key`. `--show-tokens` prints full tokens; avoid it in shared terminals, logs and agent transcripts.
+What is stored, and how:
+
+- Tokens are stored in plaintext in Git config. A GitHub token is only ever sent to github.com, a GitLab token only to its `--gitlab-host` (default gitlab.com), always over HTTPS. Pushes hand the token to git through the push command's environment, not a file, and bypass credential helpers so none of them stores it.
+- `--gpg-private-key` and `--ssh-private-key` copy the key into Git config base64-encoded, not encrypted: anyone who can read this machine's Git config can recover it. `auth set` warns about this on every store. Prefer `--gpg-key KEYID`, which only stores the id of a key in your gpg keyring.
+- `--show-tokens` prints full tokens; avoid it in shared terminals, logs and agent transcripts. Other output masks tokens to their last 4 characters.
 
 ### How rewritten commits are signed
 
 Every commit a rewrite creates (edited, replayed, folded, or recreated descendant) is re-signed. Git config is read through `git config`, so all scopes, includes and `GIT_CONFIG_*` overrides apply and a local `commit.gpgsign=false` beats a global `true`. For each commit the key is chosen in this order:
 
-1. A per-email key from `auth set` for the commit's author email (used even when `commit.gpgsign` is off).
+1. A per-email key from `auth set` for the commit's author email, GPG before SSH (used even when `commit.gpgsign` is off).
 2. If `commit.gpgsign=true`: the default `user.signingkey` (honoring `gpg.format` — `openpgp`, `x509` via gpgsm, or `ssh` — and `gpg.program`), but only when the author email is `user.email`, a UID of that GPG key, or the commit keeps its author and was already signed by that key. The default key is never attached to someone else's commits.
 3. Otherwise the commit stays unsigned.
 
-If signing is required and no key fits, or gpg/ssh-keygen fails, the rewrite aborts with `signing_failed` before any ref moves (the backup ref is still created). `apply --allow-unsigned` instead leaves those commits unsigned and lists them as `unsigned_commit` warnings. Verify after a rewrite with `git log --format='%h %G? %s' <base>..HEAD` (expect `G`).
+If signing is required and no key fits, or gpg/ssh-keygen fails, the rewrite aborts with `signing_failed` before any ref moves. `apply --allow-unsigned` instead leaves those commits unsigned and lists them as `unsigned_commit` warnings. Verify after a rewrite with `git log --format='%h %G? %s' <base>..HEAD` (expect `G`).
 
-After applying rewrites in the TUI, the result screen lists configured accounts with GitHub or GitLab tokens so you can push the rewritten branch directly instead of pushing manually.
+## JSON tool mode
 
-## JSON Tool Mode
-
-Agents and scripts can use the JSON command interface instead of driving the TUI:
+Agents and scripts can use the JSON command interface instead of driving the TUI. `help --json` prints the full machine-readable contract: commands, plan schema, operations, error and warning codes, exit codes and safety notes.
 
 ```sh
 git-backtrack help --json
@@ -87,47 +109,32 @@ git-backtrack list --path . --json
 git-backtrack validate --path . --plan plan.json --json
 git-backtrack apply --path . --plan plan.json --json --yes
 git-backtrack backups --path . --json
-git-backtrack restore --path . --json --yes --backup 20250101-120000
+git-backtrack restore --path . --json --yes
 ```
 
-`list` returns the 5 newest commits by default to keep responses small, newest first in topological order (children before parents, even when dates are out of order). Pass `--limit N` to request a different count, `--offset N` to skip newer commits (paginate), `--date YYYY-MM-DD` or `--date-range YYYY-MM-DD..YYYY-MM-DD` to filter by author date, `--since/--after` and `--until/--before` for open-ended ranges, `--author` or `--email/--mail` to filter author identity, `--stats` to include per-commit `additions`/`deletions`, or `--limit 0` (or `--all`) for every reachable commit. The response includes `total` (reachable count after filters), `limit` (applied cap, omitted when uncapped), `offset` (skipped newest count, omitted when 0), `remaining` (commits beyond the returned window, omitted when 0), and `truncated` (true when the response was capped or offset):
+Every response is one JSON object with `ok`, and `errors`/`warnings` arrays of `{code, message, hash?}` objects. Exit status 0 means success, 1 that the request was understood but refused or failed (plan errors, replay conflicts, missing `--yes`, repository or git failures), and 2 an invalid invocation (unknown command or flag, malformed flag value, missing or unreadable plan file, malformed plan JSON, invalid filter); invocation errors are JSON too (`unknown_command`, `invalid_flag`). Add `--compact` to any command for single-line JSON.
+
+### list
+
+`list` returns the 5 newest commits by default, newest first in topological order (children before parents, even when dates are out of order). The response includes `total` (reachable count after filters), `limit` (omitted when uncapped), `offset` (omitted when 0), `remaining` (commits beyond the returned window, omitted when 0) and `truncated`.
 
 ```sh
-git-backtrack list --path . --json --limit 20
+git-backtrack list --path . --json --limit 20          # or just: list 20
 git-backtrack list --path . --json --offset 5          # next page after the default 5
 git-backtrack list --path . --json --date 2026-07-12
 git-backtrack list --path . --json --date-range 2026-07-01..2026-07-12
-git-backtrack list --path . --json --author "Alice"
-git-backtrack list --path . --json --email "alice@example.com"
+git-backtrack list --path . --json --since 2026-07-01 --until 2026-07-12
+git-backtrack list --path . --json --author "Alice" --email "@example\.com$"
 git-backtrack list --path . --json --stats             # include additions/deletions per commit
-git-backtrack list --path . --json --all
+git-backtrack list --path . --json --fields hash,author_date,subject
+git-backtrack list --path . --json --all               # or --limit 0
 ```
 
-Add `--compact` to any JSON command to emit the response on a single line with no indentation (useful when piping into `jq -c` or another agent):
+`--author` is a git regular expression matched against the author's `Name <email>`; `--email` (alias `--mail`) is a case-insensitive regular expression matched against the author email alone. Given together, a commit must match both. `--fields` projects each commit onto the named keys (`hash`, `short_hash`, `parents`, `author_name`, `author_email`, `author_date`, `subject`, `message`, `additions`, `deletions`).
 
-```sh
-git-backtrack help --json --compact
-git-backtrack list --path . --json --compact
-```
+### Plans
 
-`backups` lists every `refs/backtrack-backup/<timestamp>` prefix in the repository:
-
-```json
-{
-  "ok": true,
-  "backups": [
-    {"name": "20250101-120000", "ref": "refs/backtrack-backup/20250101-120000", "created_at": "2025-01-01T12:00:00Z"}
-  ]
-}
-```
-
-`restore` re-points branch refs from a backup. It requires `--yes`. Without `--backup`, the latest backup is chosen. `--backup` accepts a bare name (`20250101-120000`), the full prefix ref (`refs/backtrack-backup/20250101-120000`), or a ref with branch suffix (`refs/backtrack-backup/20250101-120000/main`). Pass `--ref main` to check out a branch after restoring.
-
-```sh
-git-backtrack restore --path . --json --yes --backup 20250101-120000 --ref main
-```
-
-A plan names a local branch (`ref`) and its current tip (`expected_head`), so stale rewrites are rejected. The branch does not have to be checked out; if it is, the index and working tree follow the rewrite. A detached HEAD or a branch checked out in another worktree is refused.
+A plan names a local branch (`ref`) and its current tip (`expected_head`), so stale plans are rejected, plus a list of operations (an empty list is a valid no-op plan). The branch does not have to be checked out; if it is, the index and working tree follow the rewrite.
 
 ```json
 {
@@ -135,65 +142,73 @@ A plan names a local branch (`ref`) and its current tip (`expected_head`), so st
   "ref": "main",
   "expected_head": "0123456789abcdef0123456789abcdef01234567",
   "operations": [
-    {
-      "op": "edit",
-      "hash": "89abcde",
-      "message": "Improve release notes"
-    },
-    {
-      "op": "drop",
-      "hash": "fedcba9"
-    },
-    {
-      "op": "fold",
-      "hashes": ["1111111", "2222222"],
-      "anchor": "1111111"
-    },
-    {
-      "op": "smart_adjust",
-      "hashes": ["3333333", "4444444", "5555555"],
-      "adjustment": "+10h"
-    }
+    {"op": "edit", "hash": "89abcde", "message": "Improve release notes", "author_date": "2026-07-01T10:00:00+02:00"},
+    {"op": "drop", "hash": "fedcba9"},
+    {"op": "fold", "hashes": ["1111111", "2222222"], "anchor": "1111111"},
+    {"op": "smart_adjust", "hashes": ["3333333", "4444444", "5555555"], "adjustment": "+10h"},
+    {"op": "distribute", "hashes": ["6666666", "7777777"], "days": 5, "total_hours": 30, "per_day_hours": 6, "start_date": "2026-07-06"}
   ]
 }
 ```
 
-Hashes may be full 40-character hashes or unambiguous hex prefixes of at least 7 characters.
+Hashes may be full 40-character hashes or unambiguous hex prefixes of at least 7 characters, and must be reachable from `ref`. Each commit may appear in only one operation.
 
-`drop` removes a commit and replays every descendant without its change, merges included: a merge keeps its shape and its original conflict resolution, and only what changed underneath each side is carried in. Dropping the root makes its child the new root. Dropping a merge commit removes everything it merged in from the branch (the merged branch itself is untouched); a merge whose merged-in commits are all dropped disappears. `fold` combines its commits into one at the position of the oldest member, with the anchor's author, date and message; members must be non-merge commits on one line of history (each an ancestor of the next), with any number of merges in between.
+- `edit` changes any of `author_name` + `author_email` (always together), `author_date`, `committer_date` (RFC3339) and `message`. Identities must be non-empty and free of `<`, `>`, line breaks and NUL bytes (`invalid_author_identity`); surrounding whitespace is dropped. The committer name and email follow the new author only when the commit was committed by its author; a commit someone else committed (a maintainer, a forge's web UI) keeps its committer. A replacement message is stored as given, with a trailing newline added.
+- `drop` removes a commit and replays every descendant without its change, merges included: a merge keeps its shape and its original conflict resolution, and only what changed underneath each side is carried in. Dropping the root makes its child the new root. Dropping a merge commit removes everything it merged in from the branch (the merged branch itself is untouched). A merge left with nothing to merge (one parent already contains the other) disappears.
+- `fold` combines its commits into one at the position of the oldest member, with the anchor's author, date and message. Members must be non-merge commits on one line of history (each an ancestor of the next), with any number of merges in between.
+- `smart_adjust` shifts author dates like the TUI smart adjust. Provide at least two commits in newest-first order and an `adjustment` such as `+10h`, `-30m`, `1d`, or `1h +30m`. The newest selected commit receives the full adjustment, the oldest stays fixed, and commits in between are weighted by size and subject type.
+- `distribute` spreads the selected commits over business days: `total_hours` of effort is split by commit weight and filled into working windows of `per_day_hours` (default 8, starting 09:00) over `days` days from `start_date` (default: the oldest selected commit's day), skipping weekends. It fails with `schedule_capacity_exceeded` when `total_hours` exceeds `days × per_day_hours`.
 
-`validate` replays the whole plan in memory without writing commits or moving refs, so replay conflicts (`replay_conflict`, naming the commit and files) and invalid folds are reported before `apply`. This may leave unreferenced tree objects behind, which `git gc` prunes.
-
-`smart_adjust` applies the TUI smart-adjust date distribution in JSON mode. Provide at least two commits in newest-first order and an `adjustment` duration such as `+10h`, `-30m`, `1d`, or `1h +30m`. The newest selected commit receives the full adjustment, the oldest stays fixed, and intermediate commits are weighted by commit size and subject type.
+`validate` replays the whole plan in memory without writing commits or moving refs, so replay conflicts (`replay_conflict`, naming the commit and files), invalid folds and refused branches are reported before `apply`. It may leave unreferenced tree objects behind, which `git gc` prunes. Rewriting is refused for a detached HEAD (`detached_head`), a branch checked out in another worktree (`branch_checked_out_elsewhere`), and a branch with a merge, cherry-pick, revert, rebase or bisect in progress (`operation_in_progress`).
 
 ### Warnings
 
-`validate` and `apply` responses may include informational `warnings` entries. Warnings never block the rewrite — they surface potential mistakes the caller should review.
+`validate` and `apply` responses may include `warnings`. They never block the rewrite; they point out side effects worth reviewing.
 
-- `date_before_parent` — a commit whose date the plan changes (an edit, or a fold carrying its anchor's date) ends up earlier than its parent's post-plan `author_date`.
-- `date_after_child` — such a commit ends up later than a child's post-plan `author_date`.
+- `date_before_parent` / `date_after_child` — a commit whose date the plan changes (an edit, or a fold carrying its anchor's date) ends up earlier than its parent's, or later than a child's, post-plan author date. Parent edges follow the rewritten history: a dropped commit gives way to its first parent.
 - `committer_matches_author` — an explicit `committer_date` equals the `author_date`.
-- `empty_edit` — an `edit` operation did not change any fields.
+- `empty_edit` — an `edit` operation does not change anything.
 - `merge_dropped` — a dropped merge commit also removes the commits it merged in.
-- `merge_emptied` — every commit a merge brought in is dropped, so the merge disappears too.
+- `merge_emptied` — after the rewrite a merge has nothing left to merge, so it disappears.
 - `tag_not_moved` — a tag points at a rewritten commit; tags never move, so it keeps the old history reachable.
 - `branch_not_moved` — another branch's tip is rewritten but it stays on the old history (checked out in another worktree, or all its commits were dropped).
-- `unsigned_commit` (apply only, with `--allow-unsigned`): a rewritten commit was left unsigned because no key exists for its author.
+- `unsigned_commit` (apply with `--allow-unsigned`) — a rewritten commit was left unsigned because no key exists for its author.
+- `branch_not_restored` (restore) — a branch of the backup was left alone; the message says why.
 
-Parent edges in the date checks follow the rewritten history: a dropped commit gives way to its first parent.
+### Backups and restore
+
+Every `apply` that moves a ref records a backup in the same atomic transaction: `refs/backtrack-backup/<timestamp>/<branch>` holds the old tip of each branch it moved and `refs/backtrack-rewritten/<timestamp>/<branch>` the new one (a `-NN` suffix keeps two backups in one second apart). `backups` lists them, oldest first:
+
+```json
+{
+  "ok": true,
+  "backups": [
+    {"name": "20260701-120000", "ref": "refs/backtrack-backup/20260701-120000", "kind": "rewrite", "created_at": "2026-07-01T10:00:00Z"},
+    {"name": "20260701-121500-restore", "ref": "refs/backtrack-backup/20260701-121500-restore", "kind": "restore", "created_at": "2026-07-01T10:15:00Z"}
+  ]
+}
+```
+
+`restore` (requires `--yes`) sets the branches of a backup back to their old tips in one transaction. Without `--backup` it picks the latest `rewrite` backup; `--backup` accepts a bare name, the full prefix ref, or a ref with branch suffix. It only resets a branch that still points where the rewrite left it; a branch that got new commits, was reset or was deleted after the backup is skipped with `branch_not_restored` unless `--force` is given. Before moving anything, restore saves the branches it moves as a `restore` backup and reports it as `undo_backup_ref`; restoring that backup undoes the restore. When no branch could be restored, it fails with `nothing_restored`. Pass `--ref main` to check out a branch afterwards.
+
+```sh
+git-backtrack restore --path . --json --yes --backup 20260701-120000 --ref main
+git-backtrack restore --path . --json --yes --force    # also reset branches that moved since
+```
+
+Backups made by earlier versions hold every local branch and no new tips; restoring one resets every branch it holds, as before.
 
 ## Author and committer dates
 
-Rewrites never write identical author and committer dates. When a plan changes an `author_date` without an explicit `committer_date`, the committer date is set 60–150 seconds after the author date, derived deterministically from the original commit hash — so the same plan always produces the same result, and rewritten commits don't share the uniform `author == committer` pattern that real histories rarely have. An explicit `committer_date` (RFC3339) on an `edit` operation overrides the offset. Commits whose dates the plan doesn't touch keep their original author/committer divergence untouched. This is a behavior change from earlier versions, which fused both dates to the new author date.
+Rewrites never write identical author and committer dates. When a plan changes an `author_date` without an explicit `committer_date`, the committer date is set 60–150 seconds after the author date, derived deterministically from the original commit hash, so the same plan always produces the same result. An explicit `committer_date` overrides the offset. Commits whose dates the plan does not touch keep their original author/committer divergence.
 
 ## Safety
 
-History rewrites are only applied after validation. `apply` requires explicit confirmation, checks the expected head, builds and signs the complete new history first, and only then creates a backup of every local branch (`refs/backtrack-backup/<timestamp>/<branch>`, with a `-NN` suffix if two land in the same second) and moves the refs in one atomic `git update-ref` transaction recorded in the reflog. A failed apply (conflict, signing failure, conflicting local changes, a branch that moved meanwhile) leaves every ref, the index, the working tree and the backup list as they were.
+History rewrites are only applied after validation. `apply` requires `--yes`, checks the expected head, builds and signs the complete new history first, and only then moves the refs and writes the backup in one atomic `git update-ref` transaction recorded in the reflog. A failed apply (conflict, signing failure, conflicting local changes, a branch that moved meanwhile) leaves every ref, the index, the working tree and the backup list as they were.
 
 - Replays write commit objects directly: git hooks never run and commit messages are kept byte for byte (no `commit.cleanup` stripping).
 - Other local branches whose tip is a rewritten commit move along (like `git rebase --update-refs`); `updated_refs` lists every branch that moved. Branches checked out in another worktree stay put and are reported. Tags never move.
 - The `apply` response reports `head` (the tip before the rewrite), `new_head` (the tip after it) and `changed_refs` (old commit → the commit now in its place; a dropped root maps to `""`).
 - Drops, folds and restores update the index and working tree like `git checkout`; uncommitted changes that conflict with the new tree abort the operation before anything moves.
-- In the TUI, the confirm screen shows the planned rewrite (replay conflicts, refused folds, dropped merges, tags and branches left behind) before anything is applied.
 
 Deferred improvements and known limitations are tracked in [FOLLOWUPS.md](FOLLOWUPS.md).

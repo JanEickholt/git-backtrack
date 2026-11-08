@@ -7,7 +7,6 @@ what triggers the upgrade.
 
 | Item | Notes | Upgrade trigger |
 |------|-------|-----------------|
-| Warn on explicit date fusion | User-supplied `committer_date == author_date` silently recreates the uniform-equality fingerprint the auto-offset exists to kill. An informational warning fits the existing warning pattern (`empty_edit`). | First real plan hits it, or fingerprint concern becomes primary |
 | Committer-axis ordering validation | Ordering warnings are author-date-only. Auto offsets are bounded (≤150s) so noise is minimal; explicit committer dates are unvalidated. | Users set explicit far-future/past committer dates |
 | Old-vs-new delta reporting | Summary shows before→after spans over date-changed commits; per-commit deltas would add response bulk for rare need. | Someone asks for per-commit diff output |
 
@@ -27,8 +26,8 @@ what triggers the upgrade.
 
 | Item | Notes | Upgrade trigger |
 |------|-------|-----------------|
-| Full history walk | Every plan lists the whole history reachable from the branch (`rev-list --parents`) even when only recent commits change. Cheap next to the commit listing validation already does. | Repositories past ~1M commits feel slow |
-| One merge-tree process per replayed merge | Each replayed commit spawns `git merge-tree`; dropping a commit thousands of commits deep takes seconds. `merge-tree --stdin` could batch them in one process. | Deep replays become common |
+| Full history walk | Every plan lists the whole history reachable from the branch (`rev-list --parents`), and `validate` loads metadata including messages for every reachable commit, even when only recent commits change. Measured: a 20,001-commit rewrite of a 30k-commit history validates in 0.5s and applies in 0.9s. | Repositories past ~1M commits feel slow or use too much memory |
+| One merge-tree process per real merge | Replayed commits whose trees need a real three-way merge each spawn `git merge-tree` (trivial cases are resolved in-process). `merge-tree --stdin` could batch them in one process. | Deep replays across many conflicting-path merges become common |
 | Merge commits in folds | Folds refuse merge members (`fold_contains_merge`); dropping a merge (un-merge) is supported instead. | Someone needs to squash a merge into a neighbor |
 | Moving tags | Tags on rewritten commits only get a `tag_not_moved` warning, like `git rebase`. An opt-in flag could re-point lightweight tags and re-create annotated ones. | Users rewrite released history and want tags to follow |
 
@@ -36,7 +35,8 @@ what triggers the upgrade.
 
 | Item | Notes | Upgrade trigger |
 |------|-------|-----------------|
-| Encrypted secret storage | Tokens/keys sit encoded (not encrypted) in `.gitconfig`. Local threat model accepted for now; `auth set` warns on every store. OS keychain via keyring library adds a heavy dependency. | Multi-user machines or sync'd dotfiles make plaintext-adjacent storage unacceptable |
+| Encrypted secret storage | Tokens sit in plaintext and imported private keys base64-encoded (not encrypted) in git config. Local threat model accepted for now; `auth set` warns on every store and `--gpg-key` avoids storing key material. OS keychain via keyring library adds a heavy dependency. | Multi-user machines or sync'd dotfiles make plaintext-adjacent storage unacceptable |
+| Reftable and SHA-256 repositories | go-git v5 reads neither the reftable ref format nor SHA-256 object names, so such repositories are refused with an explanation. Moving the remaining go-git reads and object writes to git plumbing (`cat-file --batch`, `hash-object -w --stdin`) would lift both. | Reftable becomes git's default, or a user needs SHA-256 |
 | Untrack built binary | Repo convention tracks the 14MB `git-backtrack` binary ("chore: bump binary" commits). `.gitignore` + `git rm --cached` would slim the history; breaks anyone relying on the tracked artifact. | Decide artifact distribution story |
 
 ## Test coverage notes
