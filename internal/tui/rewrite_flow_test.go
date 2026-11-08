@@ -190,3 +190,41 @@ func TestRestoreReviewsMovesBeforeApplying(t *testing.T) {
 		t.Fatalf("after restore: log %q status %q, want b a and an undo hint", subjects, m.revertStatus)
 	}
 }
+
+// With unsigned commits allowed in the settings, a rewrite whose author has
+// no key goes through and the result screen names the unsigned commits.
+func TestAllowUnsignedSettingLetsKeylessRewritesThrough(t *testing.T) {
+	m, dir := repoModel(t,
+		[]string{"write", "a.txt", "a\n", "a"},
+		[]string{"write", "b.txt", "b\n", "b"},
+		[]string{"config", "commit.gpgsign", "true"},
+		[]string{"config", "user.signingkey", "0000000000000000"},
+		[]string{"config", "user.email", "someone-else@example.com"},
+	)
+	m.setChange(gitops.ForgeChange{OriginalHash: commitBySubject(t, m, "b").Hash, Operation: gitops.ForgeEdit, NewMessage: "b2"})
+
+	apply := func(m Model) Model {
+		updated, _ := m.handleListKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+		updated, _ = updated.(Model).handleConfirmKey(tea.KeyMsg{Type: tea.KeyEnter})
+		return updated.(Model)
+	}
+	if refused := apply(m); refused.err == nil {
+		t.Fatal("rewrite without a key for the author succeeded although signing is required")
+	}
+
+	m.settingsIndex = int(SettingAllowUnsigned)
+	m.toggleSetting(SettingAllowUnsigned)
+	m.err = nil
+	m.state = ViewList
+	m = apply(m)
+	if m.err != nil || m.result == nil || len(m.result.Unsigned) != 1 {
+		t.Fatalf("err %v result %+v, want one commit left unsigned", m.err, m.result)
+	}
+	if view := m.renderResultView(); !strings.Contains(view, "Left unsigned") {
+		t.Fatalf("result view does not name the unsigned commit:\n%s", view)
+	}
+	out, _ := exec.Command("git", "-C", dir, "log", "-1", "--format=%s %G?").Output()
+	if got := strings.TrimSpace(string(out)); got != "b2 N" {
+		t.Fatalf("head = %q, want the unsigned rewrite b2 N", got)
+	}
+}

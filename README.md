@@ -40,13 +40,14 @@ git-backtrack --plain
 git-backtrack --timezone
 git-backtrack --email
 git-backtrack --line-diffs
+git-backtrack --allow-unsigned   # see "How rewritten commits are signed"
 ```
 
 Changes are queued first and nothing is written until you apply them. Keys in the commit list:
 
 | Key | Action |
 | --- | --- |
-| `e` | Edit the commit under the cursor: author name and email, date, time, message |
+| `e` | Edit the commit under the cursor: author name and email, author date and time, committer date (empty = automatic), message |
 | `d` | Drop the selected commits (again to keep them) |
 | `f` | Fold the selected commits into one, with the author, date and message of the selected commit under the cursor |
 | `space` | Select commits for `d`, `f`, `b` and `X` |
@@ -97,7 +98,7 @@ Every commit a rewrite creates (edited, replayed, folded, or recreated descendan
 2. If `commit.gpgsign=true`: the default `user.signingkey` (honoring `gpg.format` — `openpgp`, `x509` via gpgsm, or `ssh` — and `gpg.program`), but only when the author email is `user.email`, a UID of that GPG key, or the commit keeps its author and was already signed by that key. The default key is never attached to someone else's commits.
 3. Otherwise the commit stays unsigned.
 
-If signing is required and no key fits, or gpg/ssh-keygen fails, the rewrite aborts with `signing_failed` before any ref moves. `apply --allow-unsigned` instead leaves those commits unsigned and lists them as `unsigned_commit` warnings. Verify after a rewrite with `git log --format='%h %G? %s' <base>..HEAD` (expect `G`).
+If signing is required and no key fits, or gpg/ssh-keygen fails, the rewrite aborts with `signing_failed` before any ref moves. `apply --allow-unsigned` (in the TUI: `--allow-unsigned` or the "Unsigned commits" setting) instead leaves the commits whose author has no key unsigned and lists them (`unsigned_commit` warnings in JSON mode, the result screen in the TUI). Verify after a rewrite with `git log --format='%h %G? %s' <base>..HEAD` (expect `G`).
 
 ## JSON tool mode
 

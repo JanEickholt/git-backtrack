@@ -10,18 +10,6 @@ what triggers the upgrade.
 | Committer-axis ordering validation | Ordering warnings are author-date-only. Auto offsets are bounded (≤150s) so noise is minimal; explicit committer dates are unvalidated. | Users set explicit far-future/past committer dates |
 | Old-vs-new delta reporting | Summary shows before→after spans over date-changed commits; per-commit deltas would add response bulk for rare need. | Someone asks for per-commit diff output |
 
-## Signing
-
-| Item | Notes | Upgrade trigger |
-|------|-------|-----------------|
-| TUI `--allow-unsigned` | Tool mode can opt into leaving keyless authors unsigned; the TUI only shows the `signing_failed` error. Workaround: `auth set --gpg-key` for the author or a local `commit.gpgsign=false`. | TUI-first user rewrites other authors with global signing on |
-
-## TUI parity
-
-| Item | Notes | Upgrade trigger |
-|------|-------|-----------------|
-| Manual committer date entry | Tool mode supports `committer_date`; TUI edit flow doesn't expose it yet. `cloneForgeChanges`/`forgeChangeEqual` already handle the field, so wiring is contained. | TUI-first user wants manual control |
-
 ## Rewrite engine
 
 | Item | Notes | Upgrade trigger |

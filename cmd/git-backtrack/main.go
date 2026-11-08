@@ -43,6 +43,7 @@ func main() {
 	showEmail := flag.Bool("show-email", false, "alias for --email")
 	lineDiffs := flag.Bool("line-diffs", false, "show +N/-N line diff stats in the overview")
 	showLineDiffs := flag.Bool("show-line-diffs", false, "alias for --line-diffs")
+	allowUnsigned := flag.Bool("allow-unsigned", false, "leave commits unsigned when commit.gpgsign is on but no key exists for their author (also a setting in the TUI)")
 	flag.Parse()
 	if flag.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "Error: unexpected argument %q; commands go first (run git-backtrack help --json)\n", flag.Arg(0))
@@ -95,7 +96,7 @@ func main() {
 	startCleanView := !*graphView && !*plainView || *cleanView
 	startPlainView := *plainView && !*cleanView
 	startLineDiffs := *lineDiffs || *showLineDiffs
-	model := tui.NewModelWithOptions(repo, tui.Options{CleanView: startCleanView, PlainView: startPlainView, ShowTimezone: *timezoneView || *showTimezone, ShowEmail: *emailView || *showEmail, HideLineDiffs: !startLineDiffs, GraphOrder: graphOrder})
+	model := tui.NewModelWithOptions(repo, tui.Options{CleanView: startCleanView, PlainView: startPlainView, ShowTimezone: *timezoneView || *showTimezone, ShowEmail: *emailView || *showEmail, HideLineDiffs: !startLineDiffs, GraphOrder: graphOrder, AllowUnsigned: *allowUnsigned})
 	p := tea.NewProgram(model, tea.WithAltScreen())
 
 	if _, err := p.Run(); err != nil {

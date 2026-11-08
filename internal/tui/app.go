@@ -42,6 +42,7 @@ const (
 	SettingTimezone
 	SettingEmail
 	SettingLineDiffs
+	SettingAllowUnsigned
 	SettingAuthKeys
 	settingCount
 )
@@ -53,7 +54,9 @@ const (
 	Email
 	Date
 	Time
+	CommitterDate
 	Message
+	editFieldCount
 )
 
 type Model struct {
@@ -119,6 +122,9 @@ type Options struct {
 	ShowEmail     bool
 	HideLineDiffs bool
 	GraphOrder    gitops.GraphOrder
+	// AllowUnsigned leaves commits unsigned when signing is required but no
+	// key exists for their author, instead of refusing the rewrite.
+	AllowUnsigned bool
 }
 
 type authorHistoryLoadedMsg struct {
@@ -564,7 +570,7 @@ func (m Model) visibleListRows() int {
 }
 
 func (m *Model) initEditFields() {
-	m.editFields = make([]textinput.Model, 4)
+	m.editFields = make([]textinput.Model, int(Message))
 
 	commit := m.editingCommit
 	existingChange := m.editMap[commit.Hash.String()]
@@ -574,6 +580,7 @@ func (m *Model) initEditFields() {
 	date := commit.AuthorDate.In(time.Local).Format("2006-01-02")
 	timeStr := commit.AuthorDate.In(time.Local).Format("15:04:05")
 	msg := commit.Message
+	committerDate := ""
 
 	if existingChange != nil {
 		if existingChange.NewAuthor != nil {
@@ -586,6 +593,9 @@ func (m *Model) initEditFields() {
 		}
 		if existingChange.NewMessage != "" {
 			msg = existingChange.NewMessage
+		}
+		if existingChange.NewCommitterDate != nil {
+			committerDate = existingChange.NewCommitterDate.In(time.Local).Format("2006-01-02 15:04:05")
 		}
 	}
 	msg = displayCommitMessage(msg)
@@ -610,6 +620,11 @@ func (m *Model) initEditFields() {
 	m.editFields[Time].Placeholder = "HH:MM:SS"
 	m.editFields[Time].SetValue(timeStr)
 	m.editFields[Time].Width = 40
+
+	m.editFields[CommitterDate] = textinput.New()
+	m.editFields[CommitterDate].Placeholder = "automatic"
+	m.editFields[CommitterDate].SetValue(committerDate)
+	m.editFields[CommitterDate].Width = 40
 
 	m.messageField = textarea.New()
 	m.messageField.Placeholder = "Commit message"
@@ -792,7 +807,7 @@ func (m Model) handleEditKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else {
 			m.editFields[m.focusField].Blur()
 		}
-		m.focusField = (m.focusField + 1) % 5
+		m.focusField = (m.focusField + 1) % editFieldCount
 		m.completeIdx = noCompletionIndex
 		if m.focusField == Message {
 			m.messageField.Focus()
@@ -807,7 +822,7 @@ func (m Model) handleEditKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		} else {
 			m.editFields[m.focusField].Blur()
 		}
-		m.focusField = (m.focusField + 4) % 5
+		m.focusField = (m.focusField + editFieldCount - 1) % editFieldCount
 		m.completeIdx = noCompletionIndex
 		if m.focusField == Message {
 			m.messageField.Focus()
@@ -963,6 +978,8 @@ func (m *Model) toggleSetting(item SettingItem) tea.Cmd {
 	case SettingLineDiffs:
 		m.options.HideLineDiffs = !m.options.HideLineDiffs
 		return loadLineStatsBatchCmd(m.repo, m.currentBranch, m.commits, m.firstUnloadedLineDiffIndex())
+	case SettingAllowUnsigned:
+		m.options.AllowUnsigned = !m.options.AllowUnsigned
 	}
 	return nil
 }
@@ -1577,6 +1594,21 @@ func (m Model) applyBatchChanges() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// parseCommitterDate reads the edit screen's committer date: empty leaves it
+// to the engine (kept, or following a changed author date by 60-150s).
+func parseCommitterDate(value string) (*time.Time, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, nil
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02 15:04", time.RFC3339} {
+		if parsed, err := time.ParseInLocation(layout, value, time.Local); err == nil {
+			return &parsed, nil
+		}
+	}
+	return nil, fmt.Errorf("invalid committer date %q: use YYYY-MM-DD HH:MM:SS or leave it empty", value)
+}
+
 // buildForgeChange turns the edit screen into a change, refusing input that
 // would otherwise be dropped or written as a broken commit.
 func (m Model) buildForgeChange() (gitops.ForgeChange, error) {
@@ -1601,6 +1633,11 @@ func (m Model) buildForgeChange() (gitops.ForgeChange, error) {
 	if !newDateTime.Equal(m.editingCommit.AuthorDate) {
 		change.NewDate = &newDateTime
 	}
+	committerDate, err := parseCommitterDate(m.editFields[CommitterDate].Value())
+	if err != nil {
+		return change, err
+	}
+	change.NewCommitterDate = committerDate
 
 	if m.messageField.Value() != displayCommitMessage(m.editingCommit.Message) {
 		change.NewMessage = m.messageField.Value()
@@ -1622,7 +1659,9 @@ func (m Model) handleConfirmKey(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			// Apply creates the backup itself, right before refs move.
-			result, err := gitops.NewHistoryRewriter(m.repo).Apply(m.plan)
+			rewriter := gitops.NewHistoryRewriter(m.repo)
+			rewriter.AllowUnsigned = m.options.AllowUnsigned
+			result, err := rewriter.Apply(m.plan)
 			m.plan = nil
 			if err != nil {
 				m.err = err
@@ -2286,7 +2325,7 @@ func (m Model) renderEditView() string {
 	b.WriteString(titleStyle.Render(fmt.Sprintf("Edit Commit: %s", m.editingCommit.ShortHash)))
 	b.WriteString("\n\n")
 
-	labels := []string{"Author Name", "Author Email", "Date (YYYY-MM-DD)", "Time (HH:MM:SS)"}
+	labels := []string{"Author Name", "Author Email", "Date (YYYY-MM-DD)", "Time (HH:MM:SS)", "Committer date (YYYY-MM-DD HH:MM:SS, empty = automatic)"}
 	for i, input := range m.editFields {
 		prefix := "  "
 		if i == int(m.focusField) {
@@ -2515,6 +2554,9 @@ func (m Model) renderResultView() string {
 		for _, skipped := range m.result.SkippedRefs {
 			b.WriteString(fmt.Sprintf("Left on the old history: %s (%s)\n", skipped.Ref, skipped.Reason))
 		}
+		if len(m.result.Unsigned) > 0 {
+			b.WriteString(fmt.Sprintf("Left unsigned (no signing key for their author): %s\n", shortHashList(m.result.Unsigned)))
+		}
 	}
 	if len(m.pushAccounts) > 0 {
 		b.WriteString("\nPush using:\n")
@@ -2651,6 +2693,7 @@ func (m Model) renderSettingsView() string {
 		{label: "Timezone offsets", value: settingEnabledLabel(m.options.ShowTimezone)},
 		{label: "Author emails", value: settingEnabledLabel(m.options.ShowEmail)},
 		{label: "Line diffs", value: settingEnabledLabel(m.options.showsLineDiffs())},
+		{label: "Unsigned commits", value: allowUnsignedLabel(m.options.AllowUnsigned)},
 		{label: "Auth keys", value: m.authKeysSummary()},
 	}
 
@@ -2676,6 +2719,13 @@ func (m Model) renderSettingsView() string {
 		{key: "s/esc/q", label: "close"},
 	}, m.width))
 	return b.String()
+}
+
+func allowUnsignedLabel(allow bool) string {
+	if allow {
+		return "allowed when an author has no signing key"
+	}
+	return "refused while commit.gpgsign is on"
 }
 
 func (m Model) authKeysSummary() string {

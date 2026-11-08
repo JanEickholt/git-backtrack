@@ -43,7 +43,7 @@ func TestHandleEditKeyAcceptsAuthorCompletion(t *testing.T) {
 		},
 		keys:        defaultKeyMap(),
 		focusField:  FieldName,
-		editFields:  make([]textinput.Model, 4),
+		editFields:  make([]textinput.Model, int(Message)),
 		completeIdx: noCompletionIndex,
 	}
 	for i := range m.editFields {
@@ -95,7 +95,7 @@ func TestHandleEditKeyEnterAcceptsSelectedCompletion(t *testing.T) {
 		},
 		keys:        defaultKeyMap(),
 		focusField:  FieldName,
-		editFields:  make([]textinput.Model, 4),
+		editFields:  make([]textinput.Model, int(Message)),
 		completeIdx: noCompletionIndex,
 	}
 	for i := range m.editFields {
@@ -125,7 +125,7 @@ func TestHandleEditKeyEnterSavesWhenNoCompletionSelected(t *testing.T) {
 		editMap:         make(map[string]*gitops.ForgeChange),
 		selectedCommits: make(map[string]bool),
 		focusField:      FieldName,
-		editFields:      make([]textinput.Model, 4),
+		editFields:      make([]textinput.Model, int(Message)),
 		completeIdx:     noCompletionIndex,
 	}
 	prefillEditFields(&m)
@@ -168,6 +168,7 @@ func TestHandleEditKeyRefusesInvalidInput(t *testing.T) {
 		{Date, "2026-13-45", "invalid date"},
 		{FieldName, "Bad <Name>", "contains <"},
 		{Email, "", "email is empty"},
+		{CommitterDate, "yesterday", "invalid committer date"},
 	} {
 		m := Model{
 			state:           ViewEdit,
@@ -176,7 +177,7 @@ func TestHandleEditKeyRefusesInvalidInput(t *testing.T) {
 			editMap:         make(map[string]*gitops.ForgeChange),
 			selectedCommits: make(map[string]bool),
 			focusField:      Date,
-			editFields:      make([]textinput.Model, 4),
+			editFields:      make([]textinput.Model, int(Message)),
 			completeIdx:     noCompletionIndex,
 		}
 		prefillEditFields(&m)
@@ -202,7 +203,7 @@ func TestHandleEditKeyLeftRightNavigatesCompletions(t *testing.T) {
 		},
 		keys:        defaultKeyMap(),
 		focusField:  FieldName,
-		editFields:  make([]textinput.Model, 4),
+		editFields:  make([]textinput.Model, int(Message)),
 		completeIdx: noCompletionIndex,
 	}
 	for i := range m.editFields {
@@ -237,7 +238,7 @@ func TestHandleEditKeyShiftEnterNextField(t *testing.T) {
 	m := Model{
 		keys:        defaultKeyMap(),
 		focusField:  FieldName,
-		editFields:  make([]textinput.Model, 4),
+		editFields:  make([]textinput.Model, int(Message)),
 		completeIdx: noCompletionIndex,
 	}
 	for i := range m.editFields {
@@ -295,5 +296,37 @@ func TestHandleBatchEditKeyEnterAcceptsSelectedCompletion(t *testing.T) {
 
 	if got := m.batchFields[1].Value(); got != "jan@example.com" {
 		t.Fatalf("accepted batch completion = %q, want %q", got, "jan@example.com")
+	}
+}
+
+// The committer date field is optional: empty leaves it to the engine, a
+// value sets it explicitly.
+func TestHandleEditKeySetsExplicitCommitterDate(t *testing.T) {
+	hash := plumbing.NewHash("1111111111111111111111111111111111111111")
+	m := Model{
+		state:           ViewEdit,
+		keys:            defaultKeyMap(),
+		editingCommit:   &gitops.CommitInfo{Hash: hash, AuthorName: "Jan", AuthorEmail: "jan@example.com", AuthorDate: time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC), Message: "old"},
+		editMap:         make(map[string]*gitops.ForgeChange),
+		selectedCommits: make(map[string]bool),
+		focusField:      CommitterDate,
+		editFields:      make([]textinput.Model, int(Message)),
+		completeIdx:     noCompletionIndex,
+	}
+	prefillEditFields(&m)
+	m.editFields[CommitterDate].SetValue("2024-01-03 10:00:00")
+	editing := m.editingCommit
+
+	updated, _ := m.handleEditKey(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	want := time.Date(2024, 1, 3, 10, 0, 0, 0, time.Local)
+	if len(m.editQueue) != 1 || m.editQueue[0].NewCommitterDate == nil || !m.editQueue[0].NewCommitterDate.Equal(want) || m.editQueue[0].NewDate != nil {
+		t.Fatalf("editQueue = %+v, want only the committer date %s", m.editQueue, want)
+	}
+
+	m.editingCommit = editing
+	m.initEditFields()
+	if got := m.editFields[CommitterDate].Value(); got != "2024-01-03 10:00:00" {
+		t.Fatalf("reopened edit shows committer date %q, want the queued one", got)
 	}
 }
