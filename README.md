@@ -86,7 +86,7 @@ Global Git config is used by default; add `--local` to store an entry only in th
 
 What is stored, and how:
 
-- Tokens are stored in plaintext in Git config. A GitHub token is only ever sent to github.com, a GitLab token only to its `--gitlab-host` (default gitlab.com), always over HTTPS. Pushes hand the token to git through the push command's environment, not a file, and bypass credential helpers so none of them stores it.
+- Tokens are stored in plaintext in Git config, and `~/.gitconfig` is usually readable by every user of the machine; on shared machines, store them with `--local` in a repository only you can read, or not at all. A GitHub token is only ever sent to github.com, a GitLab token only to its `--gitlab-host` (default gitlab.com), always over HTTPS. Pushes hand the token to git through the push command's environment, not a file, and bypass credential helpers so none of them stores it.
 - `--gpg-private-key` and `--ssh-private-key` copy the key into Git config base64-encoded, not encrypted: anyone who can read this machine's Git config can recover it. `auth set` warns about this on every store. Prefer `--gpg-key KEYID`, which only stores the id of a key in your gpg keyring.
 - `--show-tokens` prints full tokens; avoid it in shared terminals, logs and agent transcripts. Other output masks tokens to their last 4 characters.
 
@@ -204,7 +204,7 @@ Backups made by earlier versions hold every local branch and no new tips; restor
 
 ## Author and committer dates
 
-Rewrites never write identical author and committer dates. When a plan changes an `author_date` without an explicit `committer_date`, the committer date is set 60–150 seconds after the author date, derived deterministically from the original commit hash, so the same plan always produces the same result. An explicit `committer_date` overrides the offset. Commits whose dates the plan does not touch keep their original author/committer divergence.
+When a plan changes an `author_date` without an explicit `committer_date`, the committer date is set 60–150 seconds after the author date, derived deterministically from the original commit hash, so the same plan always produces the same result and the two dates differ. An explicit `committer_date` overrides the offset and is written as given; one equal to the author date gets a `committer_matches_author` warning. Commits whose dates the plan does not touch, replayed descendants included, keep both original dates (unlike `git rebase`, which stamps the current time as committer date).
 
 ## Safety
 
