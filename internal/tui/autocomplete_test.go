@@ -151,8 +151,8 @@ func prefillEditFields(m *Model) {
 	commit := m.editingCommit
 	m.editFields[FieldName].SetValue(commit.AuthorName)
 	m.editFields[Email].SetValue(commit.AuthorEmail)
-	m.editFields[Date].SetValue(commit.AuthorDate.In(time.Local).Format("2006-01-02"))
-	m.editFields[Time].SetValue(commit.AuthorDate.In(time.Local).Format("15:04:05"))
+	m.editFields[Date].SetValue(commit.AuthorDate.Format("2006-01-02"))
+	m.editFields[Time].SetValue(commit.AuthorDate.Format("15:04:05"))
 	m.messageField.SetValue(displayCommitMessage(commit.Message))
 }
 
@@ -321,7 +321,7 @@ func TestHandleEditKeySetsExplicitCommitterDate(t *testing.T) {
 
 	updated, _ := m.handleEditKey(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(Model)
-	want := time.Date(2024, 1, 3, 10, 0, 0, 0, time.Local)
+	want := time.Date(2024, 1, 3, 10, 0, 0, 0, time.UTC) // the commit's zone
 	if len(m.editQueue) != 1 || m.editQueue[0].NewCommitterDate == nil || !m.editQueue[0].NewCommitterDate.Equal(want) || m.editQueue[0].NewDate != nil {
 		t.Fatalf("editQueue = %+v, want only the committer date %s", m.editQueue, want)
 	}
@@ -330,5 +330,35 @@ func TestHandleEditKeySetsExplicitCommitterDate(t *testing.T) {
 	m.initEditFields()
 	if got := m.editFields[CommitterDate].Value(); got != "2024-01-03 10:00:00" {
 		t.Fatalf("reopened edit shows committer date %q, want the queued one", got)
+	}
+}
+
+// Dates are edited in the commit's own time zone, so an edit made on a
+// machine in another zone keeps the commit's offset.
+func TestEditKeepsCommitTimeZone(t *testing.T) {
+	oldLocal := time.Local
+	t.Cleanup(func() { time.Local = oldLocal })
+	time.Local = time.FixedZone("machine", 60*60)
+	newYork := time.FixedZone("", -5*60*60)
+	hash := plumbing.NewHash("1111111111111111111111111111111111111111")
+	m := Model{
+		state:           ViewEdit,
+		keys:            defaultKeyMap(),
+		editingCommit:   &gitops.CommitInfo{Hash: hash, AuthorName: "Jan", AuthorEmail: "jan@example.com", AuthorDate: time.Date(2024, 1, 2, 3, 4, 5, 0, newYork), Message: "old"},
+		editMap:         make(map[string]*gitops.ForgeChange),
+		selectedCommits: make(map[string]bool),
+	}
+	m.initEditFields()
+	if got := m.editFields[Time].Value(); got != "03:04:05" {
+		t.Fatalf("time field = %q, want the commit's own 03:04:05", got)
+	}
+	m.editFields[Time].SetValue("12:00:00")
+
+	change, err := m.buildForgeChange()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if change.NewDate == nil || change.NewDate.Format(time.RFC3339) != "2024-01-02T12:00:00-05:00" {
+		t.Fatalf("new date = %v, want 2024-01-02T12:00:00-05:00", change.NewDate)
 	}
 }

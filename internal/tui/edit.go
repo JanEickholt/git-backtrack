@@ -31,10 +31,13 @@ func (m *Model) initEditFields() {
 	commit := m.editingCommit
 	existingChange := m.editMap[commit.Hash.String()]
 
+	// Dates are shown and typed in the commit's own time zone, which an edit
+	// keeps.
+	zone := commit.AuthorDate.Location()
 	name := commit.AuthorName
 	email := commit.AuthorEmail
-	date := commit.AuthorDate.In(time.Local).Format("2006-01-02")
-	timeStr := commit.AuthorDate.In(time.Local).Format("15:04:05")
+	date := commit.AuthorDate.Format("2006-01-02")
+	timeStr := commit.AuthorDate.Format("15:04:05")
 	msg := commit.Message
 	committerDate := ""
 
@@ -44,14 +47,14 @@ func (m *Model) initEditFields() {
 			email = existingChange.NewAuthor.Email
 		}
 		if existingChange.NewDate != nil {
-			date = existingChange.NewDate.In(time.Local).Format("2006-01-02")
-			timeStr = existingChange.NewDate.In(time.Local).Format("15:04:05")
+			date = existingChange.NewDate.In(zone).Format("2006-01-02")
+			timeStr = existingChange.NewDate.In(zone).Format("15:04:05")
 		}
 		if existingChange.NewMessage != "" {
 			msg = existingChange.NewMessage
 		}
 		if existingChange.NewCommitterDate != nil {
-			committerDate = existingChange.NewCommitterDate.In(time.Local).Format("2006-01-02 15:04:05")
+			committerDate = existingChange.NewCommitterDate.In(zone).Format("2006-01-02 15:04:05")
 		}
 	}
 	msg = displayCommitMessage(msg)
@@ -333,13 +336,13 @@ func (m *Model) acceptEditCompletion(requireSelected bool) bool {
 
 // parseCommitterDate reads the edit screen's committer date: empty leaves it
 // to the engine (kept, or following a changed author date by 60-150s).
-func parseCommitterDate(value string) (*time.Time, error) {
+func parseCommitterDate(value string, zone *time.Location) (*time.Time, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return nil, nil
 	}
 	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02 15:04", time.RFC3339} {
-		if parsed, err := time.ParseInLocation(layout, value, time.Local); err == nil {
+		if parsed, err := time.ParseInLocation(layout, value, zone); err == nil {
 			return &parsed, nil
 		}
 	}
@@ -363,7 +366,8 @@ func (m Model) buildForgeChange() (gitops.ForgeChange, error) {
 		change.NewAuthor = &author
 	}
 
-	newDateTime, err := parseDateTime(m.editFields[Date].Value(), m.editFields[Time].Value(), time.Local)
+	zone := m.editingCommit.AuthorDate.Location()
+	newDateTime, err := parseDateTime(m.editFields[Date].Value(), m.editFields[Time].Value(), zone)
 	if err != nil {
 		return change, fmt.Errorf("invalid date or time: %w", err)
 	}
@@ -373,7 +377,7 @@ func (m Model) buildForgeChange() (gitops.ForgeChange, error) {
 		}
 		change.NewDate = &newDateTime
 	}
-	committerDate, err := parseCommitterDate(m.editFields[CommitterDate].Value())
+	committerDate, err := parseCommitterDate(m.editFields[CommitterDate].Value(), zone)
 	if err != nil {
 		return change, err
 	}
@@ -384,8 +388,11 @@ func (m Model) buildForgeChange() (gitops.ForgeChange, error) {
 	}
 	change.NewCommitterDate = committerDate
 
-	if m.messageField.Value() != displayCommitMessage(m.editingCommit.Message) {
-		change.NewMessage = m.messageField.Value()
+	if message := m.messageField.Value(); message != displayCommitMessage(m.editingCommit.Message) {
+		if err := gitops.ValidateMessage(message); err != nil {
+			return change, err
+		}
+		change.NewMessage = message
 	}
 
 	return change, nil
@@ -401,7 +408,8 @@ func (m Model) renderEditView() string {
 	b.WriteString(titleStyle.Render(fmt.Sprintf("Edit Commit: %s", m.editingCommit.ShortHash)))
 	b.WriteString("\n\n")
 
-	labels := []string{"Author Name", "Author Email", "Date (YYYY-MM-DD)", "Time (HH:MM:SS)", "Committer date (YYYY-MM-DD HH:MM:SS, empty = automatic)"}
+	zone := m.editingCommit.AuthorDate.Format("-0700")
+	labels := []string{"Author Name", "Author Email", "Date (YYYY-MM-DD)", "Time (HH:MM:SS, " + zone + ")", "Committer date (YYYY-MM-DD HH:MM:SS, " + zone + ", empty = automatic)"}
 	for i, input := range m.editFields {
 		prefix := "  "
 		if i == int(m.focusField) {

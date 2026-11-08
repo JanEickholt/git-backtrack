@@ -269,3 +269,31 @@ func TestDistributeSpanMatchesTotalHours(t *testing.T) {
 		t.Fatalf("total span = %s, want ~%s", spent, want)
 	}
 }
+
+// Long working days end by midnight instead of spilling into the next day,
+// which used to skip that day and stamp Saturdays for Friday's work.
+func TestDistributeLongDaysStayOnTheirDay(t *testing.T) {
+	friday := time.Date(2024, 3, 8, 10, 0, 0, 0, time.FixedZone("", 2*60*60))
+	for _, perDay := range []float64{16, 20, 24} {
+		commits := distributeCommits(t, 6, friday)
+		hashes := oldestFirstHashes(commits)
+		dates, err := DistributeCommitDates(commits, hashes, DistributeSchedule{Days: 3, PerDayHours: perDay, TotalHours: 3 * perDay})
+		if err != nil {
+			t.Fatalf("per_day %v: %v", perDay, err)
+		}
+		days := map[string]bool{}
+		for i, hash := range hashes {
+			date := dates[hash]
+			if date.Weekday() == time.Saturday || date.Weekday() == time.Sunday {
+				t.Fatalf("per_day %v: commit %d on %s", perDay, i, date.Format(time.RFC3339))
+			}
+			if _, offset := date.Zone(); offset != 2*60*60 {
+				t.Fatalf("per_day %v: commit %d moved to zone offset %d, want the commits' +0200", perDay, i, offset)
+			}
+			days[date.Format("2006-01-02")] = true
+		}
+		if !days["2024-03-08"] || !days["2024-03-11"] || !days["2024-03-12"] || len(days) != 3 {
+			t.Fatalf("per_day %v: days used = %v, want Fri 8, Mon 11 and Tue 12", perDay, days)
+		}
+	}
+}

@@ -70,13 +70,24 @@ func DistributeCommitDates(
 
 	loc := schedule.Location
 	if loc == nil {
-		loc = time.Local
+		// The oldest selected commit's zone: the commits keep their offset
+		// and the plan comes out the same on every machine.
+		loc = ordered[0].AuthorDate.Location()
 	}
 	windowLen := time.Duration(perDay * float64(time.Hour))
+	// Working days start at 09:00, or early enough to end by midnight, so no
+	// window spills into the next day.
+	dayStart := min(distributeDayStartHour*time.Hour, 24*time.Hour-windowLen)
 	durations := allocateDurations(ordered, schedule.TotalHours)
 
+	// Wall-clock times, so a daylight saving change does not shift a day.
+	onDay := func(day time.Time, sinceMidnight time.Duration) time.Time {
+		return time.Date(day.Year(), day.Month(), day.Day(), 0, 0, int(sinceMidnight/time.Second), 0, loc)
+	}
+
 	result := make(map[string]time.Time, len(ordered))
-	cursor := firstBusinessWindow(scheduleStart(ordered[0], schedule.StartDate, loc), loc)
+	day := businessDayOnOrAfter(scheduleStartDay(ordered[0], schedule.StartDate, loc))
+	cursor := onDay(day, dayStart)
 	windowEnd := cursor.Add(windowLen)
 
 	// Sequential fill with carry-over: effort crossing a window boundary
@@ -86,19 +97,21 @@ func DistributeCommitDates(
 		remaining := durations[i]
 		for remaining > 0 {
 			if !cursor.Before(windowEnd) {
-				cursor = nextBusinessWindow(windowEnd, loc)
+				day = businessDayOnOrAfter(day.AddDate(0, 0, 1))
+				cursor = onDay(day, dayStart)
 				windowEnd = cursor.Add(windowLen)
 				continue
 			}
-			available := windowEnd.Sub(cursor)
-			take := available
-			if remaining < take {
-				take = remaining
-			}
+			take := min(windowEnd.Sub(cursor), remaining)
 			cursor = cursor.Add(take)
 			remaining -= take
 		}
-		result[commit.Hash.String()] = cursor
+		// Work that fills a day up to midnight is stamped on that day.
+		stamp := cursor
+		if lastSecond := onDay(day, 24*time.Hour-time.Second); stamp.After(lastSecond) {
+			stamp = lastSecond
+		}
+		result[commit.Hash.String()] = stamp
 	}
 	return result, nil
 }
@@ -143,30 +156,24 @@ func allocateDurations(ordered []CommitInfo, totalHours float64) []time.Duration
 	return durations
 }
 
-func scheduleStart(oldest CommitInfo, startDate *time.Time, loc *time.Location) time.Time {
+// scheduleStartDay is midnight, in loc, of the day the schedule starts: the
+// requested start date, else the oldest commit's day.
+func scheduleStartDay(oldest CommitInfo, startDate *time.Time, loc *time.Location) time.Time {
 	if startDate != nil {
 		// YYYY-MM-DD strings are nominal calendar dates: take components in
 		// UTC so the requested day is stable regardless of machine timezone.
 		utc := startDate.UTC()
-		return time.Date(utc.Year(), utc.Month(), utc.Day(), distributeDayStartHour, 0, 0, 0, loc)
+		return time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, loc)
 	}
 	local := oldest.AuthorDate.In(loc)
-	return time.Date(local.Year(), local.Month(), local.Day(), distributeDayStartHour, 0, 0, 0, loc)
+	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
 }
 
-// firstBusinessWindow returns 09:00 on the first non-weekend day on or after
-// the given instant's local date.
-func firstBusinessWindow(t time.Time, loc *time.Location) time.Time {
-	local := t.In(loc)
-	for local.Weekday() == time.Saturday || local.Weekday() == time.Sunday {
-		local = time.Date(local.Year(), local.Month(), local.Day()+1, distributeDayStartHour, 0, 0, 0, loc)
+// businessDayOnOrAfter returns day, a midnight, or the Monday after it when
+// it falls on a weekend.
+func businessDayOnOrAfter(day time.Time) time.Time {
+	for day.Weekday() == time.Saturday || day.Weekday() == time.Sunday {
+		day = day.AddDate(0, 0, 1)
 	}
-	return time.Date(local.Year(), local.Month(), local.Day(), distributeDayStartHour, 0, 0, 0, loc)
-}
-
-// nextBusinessWindow returns 09:00 on the first non-weekend day strictly after
-// the given instant's local date.
-func nextBusinessWindow(t time.Time, loc *time.Location) time.Time {
-	local := t.In(loc).AddDate(0, 0, 1)
-	return firstBusinessWindow(local, loc)
+	return day
 }
