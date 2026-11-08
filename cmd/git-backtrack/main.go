@@ -4,8 +4,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -23,92 +25,104 @@ var (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "auth" {
-		os.Exit(runAuth(os.Args[2:], os.Stdout, os.Stderr))
-	}
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
 
+// run executes one invocation and returns its exit status: 0 on success, 1
+// when the work failed, 2 for an invalid invocation.
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "auth" {
+		return runAuth(args[1:], stdout, stderr)
+	}
 	// Any first argument that is not a flag names a command; tool.Run
 	// reports unknown ones instead of silently starting the TUI.
-	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
-		os.Exit(tool.Run(os.Args[1:], os.Stdout, os.Stderr))
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		return tool.Run(args, stdout, stderr)
 	}
 
-	repoPath := flag.String("path", ".", "path to git repository")
-	showVersion := flag.Bool("version", false, "show version information")
-	debugMode := flag.Bool("debug", false, "print repository and signing diagnostics without starting the TUI (read-only)")
-	graphView := flag.Bool("graph", false, "show graph rendering in the overview")
-	graphOrderValue := flag.String("graph-order", "topo", "graph order: topo, date, author-date, or first-parent")
-	cleanView := flag.Bool("clean", false, "disable graph and aligned column spacing in the overview (default)")
-	plainView := flag.Bool("plain", false, "disable graph rendering but keep aligned column spacing")
-	timezoneView := flag.Bool("timezone", false, "show timezone offsets in commit timestamps")
-	showTimezone := flag.Bool("show-timezone", false, "alias for --timezone")
-	emailView := flag.Bool("email", false, "show author emails in the overview")
-	showEmail := flag.Bool("show-email", false, "alias for --email")
-	lineDiffs := flag.Bool("line-diffs", false, "show +N/-N line diff stats in the overview")
-	showLineDiffs := flag.Bool("show-line-diffs", false, "alias for --line-diffs")
-	allowUnsigned := flag.Bool("allow-unsigned", false, "leave commits unsigned when commit.gpgsign is on but no key exists for their author (also a setting in the TUI)")
-	flag.Parse()
-	if flag.NArg() > 0 {
-		fmt.Fprintf(os.Stderr, "Error: unexpected argument %q; commands go first (run git-backtrack help --json)\n", flag.Arg(0))
-		os.Exit(2)
+	fs := flag.NewFlagSet("git-backtrack", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	repoPath := fs.String("path", ".", "path to git repository")
+	showVersion := fs.Bool("version", false, "show version information")
+	debugMode := fs.Bool("debug", false, "print repository and signing diagnostics without starting the TUI (read-only)")
+	graphView := fs.Bool("graph", false, "show graph rendering in the overview")
+	graphOrderValue := fs.String("graph-order", "topo", "graph order: topo, date, author-date, or first-parent")
+	cleanView := fs.Bool("clean", false, "disable graph and aligned column spacing in the overview (default)")
+	plainView := fs.Bool("plain", false, "disable graph rendering but keep aligned column spacing")
+	timezoneView := fs.Bool("timezone", false, "show timezone offsets in commit timestamps")
+	showTimezone := fs.Bool("show-timezone", false, "alias for --timezone")
+	emailView := fs.Bool("email", false, "show author emails in the overview")
+	showEmail := fs.Bool("show-email", false, "alias for --email")
+	lineDiffs := fs.Bool("line-diffs", false, "show +N/-N line diff stats in the overview")
+	showLineDiffs := fs.Bool("show-line-diffs", false, "alias for --line-diffs")
+	allowUnsigned := fs.Bool("allow-unsigned", false, "leave commits unsigned when commit.gpgsign is on but no key exists for their author (also a setting in the TUI)")
+	if status, done := parseCommandLine(fs, args, stderr, "commands go first (run git-backtrack help --json)"); done {
+		return status
 	}
 
 	if *showVersion {
-		fmt.Printf("git-backtrack %s (commit: %s, built: %s)\n", version, commit, date)
-		os.Exit(0)
+		fmt.Fprintf(stdout, "git-backtrack %s (commit: %s, built: %s)\n", version, commit, date)
+		return 0
 	}
 
 	graphOrder, err := gitops.ParseGraphOrder(*graphOrderValue)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 2
 	}
 
 	repo, err := gitops.Open(*repoPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error opening repository: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "Error opening repository: %v\n", err)
+		return 1
 	}
-
 	if *debugMode {
-		fmt.Println("Debug mode - testing git operations...")
-		commits, err := repo.ListAllCommitsWithStats(gitops.DefaultGraphOrder(), false)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error listing commits: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Found %d commits\n", len(commits))
-		for i, c := range commits {
-			if i >= 10 {
-				fmt.Println("... (showing first 10)")
-				break
-			}
-			fmt.Printf("  %s %s <%s> %s\n", c.ShortHash, c.AuthorName, c.AuthorEmail, c.AuthorDate.Format("2006-01-02"))
-		}
-
-		sigCfg, err := repo.GetSigningConfig()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "signing config error: %v\n", err)
-		} else {
-			fmt.Printf("SignCommits: %v\nSigningKey: %q\nKeyType: %q\n", sigCfg.SignCommits, sigCfg.SigningKey, sigCfg.KeyType)
-		}
-		fmt.Println("Debug mode completed successfully.")
-		os.Exit(0)
+		return runDebug(repo, stdout, stderr)
 	}
 
-	startCleanView := !*graphView && !*plainView || *cleanView
-	startPlainView := *plainView && !*cleanView
 	startLineDiffs := *lineDiffs || *showLineDiffs
-	model := tui.NewModelWithOptions(repo, tui.Options{CleanView: startCleanView, PlainView: startPlainView, ShowTimezone: *timezoneView || *showTimezone, ShowEmail: *emailView || *showEmail, HideLineDiffs: !startLineDiffs, GraphOrder: graphOrder, AllowUnsigned: *allowUnsigned})
-	p := tea.NewProgram(model, tea.WithAltScreen())
-
-	if _, err := p.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
-		os.Exit(1)
+	model := tui.NewModelWithOptions(repo, tui.Options{
+		CleanView:     !*graphView && !*plainView || *cleanView,
+		PlainView:     *plainView && !*cleanView,
+		ShowTimezone:  *timezoneView || *showTimezone,
+		ShowEmail:     *emailView || *showEmail,
+		HideLineDiffs: !startLineDiffs,
+		GraphOrder:    graphOrder,
+		AllowUnsigned: *allowUnsigned,
+	})
+	if _, err := tea.NewProgram(model, tea.WithAltScreen()).Run(); err != nil {
+		fmt.Fprintf(stderr, "Error running TUI: %v\n", err)
+		return 1
 	}
+	return 0
 }
 
-func runAuth(args []string, stdout, stderr *os.File) int {
+// runDebug prints what the TUI would start from: the newest commits and the
+// signing configuration. It changes nothing.
+func runDebug(repo *gitops.Repository, stdout, stderr io.Writer) int {
+	commits, err := repo.ListAllCommitsWithStats(gitops.DefaultGraphOrder(), false)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error listing commits: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Found %d commits\n", len(commits))
+	for i, c := range commits {
+		if i >= 10 {
+			fmt.Fprintln(stdout, "... (showing first 10)")
+			break
+		}
+		fmt.Fprintf(stdout, "  %s %s <%s> %s\n", c.ShortHash, c.AuthorName, c.AuthorEmail, c.AuthorDate.Format("2006-01-02"))
+	}
+	sigCfg, err := repo.GetSigningConfig()
+	if err != nil {
+		fmt.Fprintf(stderr, "signing config error: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "SignCommits: %v\nSigningKey: %q\nKeyType: %q\n", sigCfg.SignCommits, sigCfg.SigningKey, sigCfg.KeyType)
+	return 0
+}
+
+func runAuth(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		printAuthUsage(stdout)
 		return 0
@@ -128,8 +142,8 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 		sshPrivateKey := fs.String("ssh-private-key", "", "SSH private key file for the email")
 		global := fs.Bool("global", true, "store in global git config (default)")
 		local := fs.Bool("local", false, "store in local repository config instead of global config")
-		if err := fs.Parse(args[1:]); err != nil {
-			return 2
+		if status, done := parseCommandLine(fs, args[1:], stderr, "every value needs its flag, e.g. --email EMAIL"); done {
+			return status
 		}
 		repo, err := gitops.Open(*path)
 		if err != nil {
@@ -206,7 +220,7 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 			scope = "global"
 		}
 		fmt.Fprintf(stdout, "stored %s auth config for %s\n", scope, strings.TrimSpace(*email))
-		fmt.Fprintln(stdout, "note: tokens and keys are stored encoded, not encrypted, in git config; anyone who can read this machine's git config can recover them")
+		fmt.Fprintln(stdout, "note: tokens are stored in plaintext and private keys base64-encoded, not encrypted, in git config; anyone who can read that config can recover them")
 		return 0
 
 	case "remove":
@@ -216,8 +230,8 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 		email := fs.String("email", "", "email address whose credentials to delete")
 		global := fs.Bool("global", true, "remove from global git config (default)")
 		local := fs.Bool("local", false, "remove from local repository config instead of global config")
-		if err := fs.Parse(args[1:]); err != nil {
-			return 2
+		if status, done := parseCommandLine(fs, args[1:], stderr, "every value needs its flag, e.g. --email EMAIL"); done {
+			return status
 		}
 		repo, err := gitops.Open(*path)
 		if err != nil {
@@ -246,8 +260,8 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 		path := fs.String("path", ".", "path to git repository")
 		email := fs.String("email", "", "email address to read credentials for")
 		showTokens := fs.Bool("show-tokens", false, "print full token values (SECRET: prints plaintext tokens)")
-		if err := fs.Parse(args[1:]); err != nil {
-			return 2
+		if status, done := parseCommandLine(fs, args[1:], stderr, "every value needs its flag, e.g. --email EMAIL"); done {
+			return status
 		}
 		repo, err := gitops.Open(*path)
 		if err != nil {
@@ -268,8 +282,8 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 		fs.SetOutput(stderr)
 		path := fs.String("path", ".", "path to git repository")
 		showTokens := fs.Bool("show-tokens", false, "print full token values (SECRET: prints plaintext tokens)")
-		if err := fs.Parse(args[1:]); err != nil {
-			return 2
+		if status, done := parseCommandLine(fs, args[1:], stderr, "every value needs its flag, e.g. --email EMAIL"); done {
+			return status
 		}
 		repo, err := gitops.Open(*path)
 		if err != nil {
@@ -294,6 +308,23 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 	}
 }
 
+// parseCommandLine parses args into fs. done reports that the invocation is
+// over: -h printed the usage (status 0), or a malformed flag or a stray
+// argument was reported (status 2, with hint for the latter).
+func parseCommandLine(fs *flag.FlagSet, args []string, stderr io.Writer, hint string) (status int, done bool) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0, true
+		}
+		return 2, true
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "Error: unexpected argument %q; %s\n", fs.Arg(0), hint)
+		return 2, true
+	}
+	return 0, false
+}
+
 func providedFlags(fs *flag.FlagSet) map[string]bool {
 	provided := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) {
@@ -302,7 +333,7 @@ func providedFlags(fs *flag.FlagSet) map[string]bool {
 	return provided
 }
 
-func printAuthUsage(out *os.File) {
+func printAuthUsage(out io.Writer) {
 	fmt.Fprintln(out, `Usage:
   git-backtrack auth set --email EMAIL [--github-token TOKEN] [--gitlab-token TOKEN [--gitlab-host HOST]] [--gpg-key KEYID | --gpg-private-key PATH] [--ssh-private-key PATH] [--global] [--local] [--path PATH]
   git-backtrack auth get --email EMAIL [--show-tokens] [--path PATH]
@@ -323,13 +354,13 @@ in shared terminals, logs, CI output or agent transcripts; the default output
 masks tokens to their last 4 characters.`)
 }
 
-func warnShowTokens(stderr *os.File, show bool) {
+func warnShowTokens(stderr io.Writer, show bool) {
 	if show {
 		fmt.Fprintln(stderr, "warning: --show-tokens prints secrets in plaintext")
 	}
 }
 
-func printMailAuth(out *os.File, cfg gitops.MailAuthConfig, showTokens bool) {
+func printMailAuth(out io.Writer, cfg gitops.MailAuthConfig, showTokens bool) {
 	fmt.Fprintf(out, "%s\n", cfg.Email)
 	fmt.Fprintf(out, "  github-token: %s\n", printableSecret(cfg.GitHubToken, showTokens))
 	fmt.Fprintf(out, "  gitlab-token: %s\n", printableSecret(cfg.GitLabToken, showTokens))
