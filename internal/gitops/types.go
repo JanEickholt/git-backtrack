@@ -42,9 +42,12 @@ type SigningConfig struct {
 }
 
 type MailAuthConfig struct {
-	Email             string
-	GitHubToken       string
-	GitLabToken       string
+	Email       string
+	GitHubToken string
+	GitLabToken string
+	// GitLabHost is the host the GitLab token may be sent to; empty means
+	// gitlab.com.
+	GitLabHost        string
 	GPGKey            string
 	GPGPrivateKey     string
 	GPGFingerprint    string

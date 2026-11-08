@@ -118,6 +118,7 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 		email := fs.String("email", "", "email address to attach credentials to")
 		githubToken := fs.String("github-token", "", "GitHub auth token for the email")
 		gitlabToken := fs.String("gitlab-token", "", "GitLab auth token for the email")
+		gitlabHost := fs.String("gitlab-host", "", "host the GitLab token may be sent to (default gitlab.com); set it for a self-hosted GitLab")
 		gpgPrivateKey := fs.String("gpg-private-key", "", "GPG private key file for the email (copied into git config)")
 		gpgKey := fs.String("gpg-key", "", "GPG key id/fingerprint already in your keyring to sign this email's commits (nothing secret is stored)")
 		sshPrivateKey := fs.String("ssh-private-key", "", "SSH private key file for the email")
@@ -147,6 +148,9 @@ func runAuth(args []string, stdout, stderr *os.File) int {
 		}
 		if provided["gitlab-token"] {
 			cfg.GitLabToken = *gitlabToken
+		}
+		if provided["gitlab-host"] {
+			cfg.GitLabHost = *gitlabHost
 		}
 		if provided["gpg-private-key"] && strings.TrimSpace(*gpgPrivateKey) == "" {
 			cfg.GPGPrivateKey = ""
@@ -296,7 +300,7 @@ func providedFlags(fs *flag.FlagSet) map[string]bool {
 
 func printAuthUsage(out *os.File) {
 	fmt.Fprintln(out, `Usage:
-  git-backtrack auth set --email EMAIL [--github-token TOKEN] [--gitlab-token TOKEN] [--gpg-key KEYID | --gpg-private-key PATH] [--ssh-private-key PATH] [--global] [--local] [--path PATH]
+  git-backtrack auth set --email EMAIL [--github-token TOKEN] [--gitlab-token TOKEN [--gitlab-host HOST]] [--gpg-key KEYID | --gpg-private-key PATH] [--ssh-private-key PATH] [--global] [--local] [--path PATH]
   git-backtrack auth get --email EMAIL [--show-tokens] [--path PATH]
   git-backtrack auth list [--show-tokens] [--path PATH]
   git-backtrack auth remove --email EMAIL [--global] [--local] [--path PATH]
@@ -305,6 +309,10 @@ Signing: rewritten commits by EMAIL are signed with the per-email key.
   --gpg-key KEYID          use a key already in your gpg keyring (recommended; stores only the id)
   --gpg-private-key PATH   copy an exported private key into git config (encoded, NOT encrypted)
 Pass an empty value (e.g. --gpg-key "") to remove a setting.
+
+Pushing (TUI result screen): a GitHub token is only sent to github.com, a GitLab
+token only to --gitlab-host (default gitlab.com). Tokens are stored in plaintext
+in git config.
 
 Warning: --show-tokens prints full secret tokens in plaintext. Do not use it
 in shared terminals, logs, CI output or agent transcripts; the default output
@@ -321,6 +329,9 @@ func printMailAuth(out *os.File, cfg gitops.MailAuthConfig, showTokens bool) {
 	fmt.Fprintf(out, "%s\n", cfg.Email)
 	fmt.Fprintf(out, "  github-token: %s\n", printableSecret(cfg.GitHubToken, showTokens))
 	fmt.Fprintf(out, "  gitlab-token: %s\n", printableSecret(cfg.GitLabToken, showTokens))
+	if cfg.GitLabHost != "" {
+		fmt.Fprintf(out, "  gitlab-host: %s\n", cfg.GitLabHost)
+	}
 	fmt.Fprintf(out, "  gpg-fingerprint: %s\n", valueOrUnset(gpgStatus(cfg)))
 	fmt.Fprintf(out, "  ssh-private-key: %s\n", sshStatus(cfg))
 }

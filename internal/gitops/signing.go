@@ -244,6 +244,9 @@ func (r *Repository) SetMailAuthConfig(cfg MailAuthConfig, global bool) error {
 	if err := r.configSetOrUnset(global, mailAuthKey(cfg.Email, "gitlab-token"), cfg.GitLabToken); err != nil {
 		return err
 	}
+	if err := r.configSetOrUnset(global, mailAuthKey(cfg.Email, "gitlab-host"), strings.ToLower(strings.TrimSpace(cfg.GitLabHost))); err != nil {
+		return err
+	}
 	if err := r.configSetOrUnset(global, mailAuthKey(cfg.Email, "gpg-private-key"), base64.StdEncoding.EncodeToString([]byte(cfg.GPGPrivateKey))); err != nil {
 		return err
 	}
@@ -319,6 +322,7 @@ func (r *Repository) getMailAuthConfig(email string, scopes []string) (*MailAuth
 	}{
 		{"github-token", func(v string) { cfg.GitHubToken = v }},
 		{"gitlab-token", func(v string) { cfg.GitLabToken = v }},
+		{"gitlab-host", func(v string) { cfg.GitLabHost = v }},
 		{"gpg-private-key", func(v string) {
 			decoded, err := base64.StdEncoding.DecodeString(v)
 			if err == nil {
