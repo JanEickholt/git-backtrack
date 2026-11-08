@@ -234,12 +234,12 @@ func (s *commitSigner) sign(commitHash plumbing.Hash, authorEmail string, origin
 
 	var sig string
 	switch cfg.KeyType {
-	case "gpg", "":
+	case "gpg", "", "x509":
 		sig, err = s.signGPG(payload, cfg)
 	case "ssh":
 		sig, err = s.signSSH(payload, cfg)
 	default:
-		err = fmt.Errorf("unsupported signing format %q (gpg.format); only openpgp and ssh are supported", cfg.KeyType)
+		err = fmt.Errorf("unsupported signing format %q (gpg.format); openpgp, x509 and ssh are supported", cfg.KeyType)
 	}
 	if err != nil {
 		return fail(err)
@@ -280,17 +280,24 @@ func encodeCommit(repo *Repository, commit *object.Commit) ([]byte, error) {
 }
 
 func (s *commitSigner) gpgProgram(cfg *SigningConfig) string {
+	if cfg.KeyType == "x509" {
+		if cfg.Program != "" {
+			return cfg.Program
+		}
+		return "gpgsm"
+	}
 	if cfg.KeyType != "ssh" && cfg.Program != "" {
 		return cfg.Program
 	}
-	if s.base.KeyType != "ssh" && s.base.Program != "" {
+	if s.base.KeyType != "ssh" && s.base.KeyType != "x509" && s.base.Program != "" {
 		return s.base.Program
 	}
 	return "gpg"
 }
 
-// signGPG mirrors git's own invocation (`gpg --status-fd=2 -bsau <key>`) and,
-// like git, only trusts the result when gpg reports SIG_CREATED.
+// signGPG mirrors git's own invocation (`gpg --status-fd=2 -bsau <key>`, the
+// same for gpgsm/x509) and, like git, only trusts the result when the program
+// reports SIG_CREATED.
 func (s *commitSigner) signGPG(payload []byte, cfg *SigningConfig) (string, error) {
 	program := s.gpgProgram(cfg)
 	env := os.Environ()

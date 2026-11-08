@@ -16,20 +16,14 @@ import (
 // worktree, include/includeIf and GIT_CONFIG_* overrides). Missing keys
 // return ok=false without error.
 func (r *Repository) gitConfigValue(args ...string) (string, bool, error) {
-	cmd := exec.Command("git", append([]string{"-C", r.path, "config"}, args...)...)
-	cmd.Env = os.Environ()
-	output, err := cmd.CombinedOutput()
+	output, err := r.gitOutput(append([]string{"config"}, args...)...)
 	if err != nil {
-		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
+		if exitCode(err) == 1 {
 			return "", false, nil
 		}
-		text := strings.TrimSpace(string(output))
-		if text == "" {
-			return "", false, err
-		}
-		return "", false, fmt.Errorf("git config %s: %s: %w", strings.Join(args, " "), text, err)
+		return "", false, err
 	}
-	return strings.TrimRight(string(output), "\r\n"), true, nil
+	return strings.TrimRight(output, "\r\n"), true, nil
 }
 
 func (r *Repository) GetUserIdentity() (*UserIdentity, error) {
@@ -77,8 +71,11 @@ func (r *Repository) GetSigningConfig() (*SigningConfig, error) {
 	}
 
 	programKeys := []string{"gpg.openpgp.program", "gpg.program"}
-	if cfg.KeyType == "ssh" {
+	switch cfg.KeyType {
+	case "ssh":
 		programKeys = []string{"gpg.ssh.program"}
+	case "x509":
+		programKeys = []string{"gpg.x509.program"}
 	}
 	for _, key := range programKeys {
 		value, ok, err := r.gitConfigValue("--get", key)
@@ -161,11 +158,13 @@ func ReadGPGPrivateKey(path string) (string, string, string, error) {
 	if err != nil {
 		return "", "", "", err
 	}
-	cmd := exec.Command("gpg", "--import-options", "show-only", "--with-colons", "--import", path)
+	cmd := exec.Command("gpg", "--batch", "--import-options", "show-only", "--with-colons", "--import", path)
 	cmd.Env = os.Environ()
-	output, err := cmd.CombinedOutput()
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
 	if err != nil {
-		return "", "", "", fmt.Errorf("gpg inspect failed: %s: %w", strings.TrimSpace(string(output)), err)
+		return "", "", "", fmt.Errorf("gpg inspect failed: %s: %w", strings.TrimSpace(stderr.String()), err)
 	}
 	fingerprint := parseGPGFingerprint(string(output))
 	if fingerprint == "" {
@@ -196,46 +195,30 @@ func parseGPGFingerprint(output string) string {
 	return ""
 }
 
+// configGet reads key from one scope. Scoped reads skip include.* by default
+// in git, so --includes keeps entries kept in included files visible.
 func (r *Repository) configGet(scope, key string) (string, bool, error) {
 	if scope == "" {
 		return r.gitConfigValue("--get", key)
 	}
-	return r.gitConfigValue(scope, "--get", key)
+	return r.gitConfigValue(scope, "--includes", "--get", key)
+}
+
+func configScope(global bool) string {
+	if global {
+		return "--global"
+	}
+	return "--local"
 }
 
 func (r *Repository) configSet(global bool, key, value string) error {
-	scope := "--local"
-	if global {
-		scope = "--global"
-	}
-	cmd := exec.Command("git", "-C", r.path, "config", scope, key, value)
-	cmd.Env = os.Environ()
-	if output, err := cmd.CombinedOutput(); err != nil {
-		text := strings.TrimSpace(string(output))
-		if text == "" {
-			return err
-		}
-		return fmt.Errorf("git config %s %s: %s: %w", scope, key, text, err)
-	}
-	return nil
+	_, err := r.gitOutput("config", configScope(global), key, value)
+	return err
 }
 
 func (r *Repository) configUnset(global bool, key string) error {
-	scope := "--local"
-	if global {
-		scope = "--global"
-	}
-	cmd := exec.Command("git", "-C", r.path, "config", scope, "--unset", key)
-	cmd.Env = os.Environ()
-	if output, err := cmd.CombinedOutput(); err != nil {
-		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 5 {
-			return nil
-		}
-		text := strings.TrimSpace(string(output))
-		if text == "" {
-			return err
-		}
-		return fmt.Errorf("git config %s --unset %s: %s: %w", scope, key, text, err)
+	if _, err := r.gitOutput("config", configScope(global), "--unset-all", key); err != nil && exitCode(err) != 5 {
+		return err
 	}
 	return nil
 }
@@ -264,11 +247,6 @@ func (r *Repository) SetMailAuthConfig(cfg MailAuthConfig, global bool) error {
 	if err := r.configSetOrUnset(global, mailAuthKey(cfg.Email, "gpg-private-key"), base64.StdEncoding.EncodeToString([]byte(cfg.GPGPrivateKey))); err != nil {
 		return err
 	}
-	if cfg.GPGPrivateKey == "" {
-		if err := r.configUnset(global, mailAuthKey(cfg.Email, "gpg-private-key")); err != nil {
-			return err
-		}
-	}
 	if err := r.configSetOrUnset(global, mailAuthKey(cfg.Email, "gpg-fingerprint"), cfg.GPGFingerprint); err != nil {
 		return err
 	}
@@ -290,11 +268,6 @@ func (r *Repository) SetMailAuthConfig(cfg MailAuthConfig, global bool) error {
 	}
 	if err := r.configSetOrUnset(global, mailAuthKey(cfg.Email, "ssh-private-key"), base64.StdEncoding.EncodeToString([]byte(cfg.SSHPrivateKey))); err != nil {
 		return err
-	}
-	if cfg.SSHPrivateKey == "" {
-		if err := r.configUnset(global, mailAuthKey(cfg.Email, "ssh-private-key")); err != nil {
-			return err
-		}
 	}
 	if err := r.configSetOrUnset(global, mailAuthKey(cfg.Email, "ssh-private-key-path"), cfg.SSHPrivateKeyPath); err != nil {
 		return err
@@ -366,20 +339,14 @@ func (r *Repository) getMailAuthConfig(email string, scopes []string) (*MailAuth
 func (r *Repository) ListMailAuthConfigs() ([]MailAuthConfig, error) {
 	emails := map[string]bool{}
 	for _, scope := range []string{"--global", "--local"} {
-		cmd := exec.Command("git", "-C", r.path, "config", scope, "--get-regexp", `^git-backtrack-mail-[0-9a-f]+\.email$`)
-		cmd.Env = os.Environ()
-		output, err := cmd.CombinedOutput()
+		output, err := r.gitOutput("config", scope, "--includes", "--get-regexp", `^git-backtrack-mail-[0-9a-f]+\.email$`)
 		if err != nil {
-			if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
+			if exitCode(err) == 1 {
 				continue
 			}
-			text := strings.TrimSpace(string(output))
-			if text == "" {
-				return nil, err
-			}
-			return nil, fmt.Errorf("git config --get-regexp mail auth: %s: %w", text, err)
+			return nil, fmt.Errorf("list mail auth entries: %w", err)
 		}
-		for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
+		for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
 			fields := strings.Fields(line)
 			if len(fields) >= 2 {
 				emails[normalizeMail(fields[1])] = true
