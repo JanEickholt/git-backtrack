@@ -318,3 +318,36 @@ func TestPlanReportsSignaturesRemovedWhenSigningIsOff(t *testing.T) {
 		t.Fatalf("signatures removed = %v although signing is on", plan.SignaturesRemoved)
 	}
 }
+
+// A commit signed only with gpgsig-sha256 still counts as signed, although
+// go-git's decoder drops that header.
+func TestPlanReportsRemovedSHA256OnlySignature(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "root")
+	commitFile(t, dir, "b.txt", "b\n", "signed")
+
+	raw := gitOutput(t, dir, "cat-file", "commit", "HEAD")
+	header, message, _ := strings.Cut(raw, "\n\n")
+	sig := "gpgsig-sha256 -----BEGIN PGP SIGNATURE-----\n placeholder\n -----END PGP SIGNATURE-----"
+	cmd := exec.Command("git", "-C", dir, "hash-object", "-t", "commit", "-w", "--stdin")
+	cmd.Stdin = strings.NewReader(header + "\n" + sig + "\n\n" + message)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("write commit with gpgsig-sha256: %v", err)
+	}
+	signed := plumbing.NewHash(strings.TrimSpace(string(out)))
+	gitOutput(t, dir, "update-ref", "refs/heads/main", signed.String())
+	root := plumbing.NewHash(rev(t, dir, "main~1"))
+
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open repo: %v", err)
+	}
+	plan, err := NewHistoryRewriter(repo).Plan([]ForgeChange{{OriginalHash: root, NewMessage: "root, reworded"}})
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if len(plan.SignaturesRemoved) != 1 || plan.SignaturesRemoved[0] != signed {
+		t.Fatalf("signatures removed = %v, want %s", plan.SignaturesRemoved, signed)
+	}
+}

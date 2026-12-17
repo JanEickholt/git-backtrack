@@ -1,10 +1,13 @@
 package gitops
 
 import (
+	"bufio"
+	"bytes"
 	"fmt"
-	"slices"
+	"io"
 	"strings"
 
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/ianaindex"
@@ -65,7 +68,17 @@ func (n *plannedCommit) convertTextToUTF8() {
 // findRemovedSignatures records the rewritten commits that lose their
 // signature because the signer would leave them unsigned on purpose.
 func (hr *HistoryRewriter) findRemovedSignatures(plan *RewritePlan) error {
-	if !slices.ContainsFunc(plan.nodes, (*plannedCommit).replacesSigned) {
+	var signed []*plannedCommit
+	for _, node := range plan.nodes {
+		ok, err := hr.replacesSigned(node)
+		if err != nil {
+			return err
+		}
+		if ok {
+			signed = append(signed, node)
+		}
+	}
+	if len(signed) == 0 {
 		return nil
 	}
 	signer, err := newCommitSigner(hr.repo, false)
@@ -73,10 +86,7 @@ func (hr *HistoryRewriter) findRemovedSignatures(plan *RewritePlan) error {
 		return err
 	}
 	defer signer.close()
-	for _, node := range plan.nodes {
-		if !node.replacesSigned() {
-			continue
-		}
+	for _, node := range signed {
 		// An error means a signature is required but cannot be made, which
 		// apply reports as signing_failed instead.
 		if cfg, err := signer.resolve(node.author.Email, node.meta.Hash); err == nil && cfg == nil {
@@ -86,12 +96,42 @@ func (hr *HistoryRewriter) findRemovedSignatures(plan *RewritePlan) error {
 	return nil
 }
 
-func (n *plannedCommit) replacesSigned() bool {
-	return isSigned(n.original) || isSigned(n.meta)
+func (hr *HistoryRewriter) replacesSigned(n *plannedCommit) (bool, error) {
+	for _, commit := range []*object.Commit{n.original, n.meta} {
+		if signed, err := hr.isSigned(commit); signed || err != nil {
+			return signed, err
+		}
+	}
+	return false, nil
 }
 
-func isSigned(commit *object.Commit) bool {
-	return commit.PGPSignature != "" || slices.ContainsFunc(commit.ExtraHeaders, func(header object.ExtraHeader) bool {
-		return strings.HasPrefix(header.Key, "gpgsig")
-	})
+// isSigned scans the raw header lines because go-git's decoder drops
+// gpgsig-sha256 without a trace.
+func (hr *HistoryRewriter) isSigned(commit *object.Commit) (bool, error) {
+	if commit.PGPSignature != "" {
+		return true, nil
+	}
+	obj, err := hr.repo.repo.Storer.EncodedObject(plumbing.CommitObject, commit.Hash)
+	if err != nil {
+		return false, fmt.Errorf("read commit %s: %w", shortHash(commit.Hash), err)
+	}
+	reader, err := obj.Reader()
+	if err != nil {
+		return false, fmt.Errorf("read commit %s: %w", shortHash(commit.Hash), err)
+	}
+	defer reader.Close()
+	lines := bufio.NewReader(reader)
+	for {
+		line, err := lines.ReadBytes('\n')
+		if bytes.HasPrefix(line, []byte("gpgsig")) {
+			return true, nil
+		}
+		// The first blank line ends the headers.
+		if len(line) == 0 || line[0] == '\n' || err == io.EOF {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("read commit %s: %w", shortHash(commit.Hash), err)
+		}
+	}
 }
