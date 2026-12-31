@@ -67,7 +67,7 @@ func toolHelp() HelpResponse {
 			{Name: "validate", Usage: "git-backtrack validate --path . --plan plan.json --json", Description: "Validate a rewrite plan and return normalized resolved operations. The whole rewrite is replayed in memory (no commit is written, no ref moves), so replay conflicts and structural problems are reported here; this may leave unreferenced tree objects that git gc prunes.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact"}},
 			{Name: "apply", Usage: "git-backtrack apply --path . --plan plan.json --json --yes [--allow-unsigned]", Description: "Validate then apply a rewrite plan to the plan's local branch (it does not have to be checked out; if it is, the index and working tree follow). Requires --yes and creates a backup for real rewrites. Other local branches whose tip is a rewritten commit move along. Rewritten commits are signed per git config (commit.gpgsign, user.signingkey, gpg.format) or per-email keys from `git-backtrack auth set`; if a required signature cannot be made, apply fails with signing_failed and no ref moves. --allow-unsigned instead leaves commits whose author has no key unsigned and reports them as unsigned_commit warnings.", Flags: []string{"--path <repo>", "--plan <file>", "--json", "--compact", "--yes", "--allow-unsigned"}},
 			{Name: "backups", Usage: "git-backtrack backups --path . --json", Description: "List all backups, oldest first. kind is rewrite for backups taken by apply and restore for the undo backups taken by restore.", Flags: []string{"--path <repo>", "--json", "--compact"}},
-			{Name: "restore", Usage: "git-backtrack restore --path . --json --yes [--backup <name-or-ref>] [--force] [--ref <branch>]", Description: "Set the branches a backup holds back to their backed-up commits, in one atomic transaction. Requires --yes. Defaults to the latest rewrite backup when --backup is omitted. A branch is only reset while it still points where the rewrite left it; branches that got new commits, were reset or deleted after the backup are skipped with branch_not_restored unless --force is given. Every restore that moves a branch first saves the moved branches as a restore backup (undo_backup_ref); restoring that backup undoes the restore. Fails with nothing_restored when no branch of the backup could be restored.", Flags: []string{"--path <repo>", "--json", "--compact", "--yes", "--backup <name-or-ref>", "--force", "--ref <branch>"}},
+			{Name: "restore", Usage: "git-backtrack restore --path . --json --yes [--backup <name-or-ref>] [--force] [--ref <branch>]", Description: "Set the branches a backup holds back to their backed-up commits, in one atomic transaction. Requires --yes. Defaults to the latest rewrite backup when --backup is omitted. When a backup records rewritten tips, restore skips branches that moved or were deleted since the rewrite unless --force is given. Older backups can recreate deleted branches without --force. Only resets of existing branches produce an undo_backup_ref. Each branch_recreated_without_undo warning names a recreated branch that undo will leave in place. Fails with nothing_restored when no branch of the backup could be restored.", Flags: []string{"--path <repo>", "--json", "--compact", "--yes", "--backup <name-or-ref>", "--force", "--ref <branch>"}},
 		},
 		HashRules: HashRules{
 			MinimumPrefixLength: minHashPrefixLength,
@@ -98,7 +98,7 @@ func toolHelp() HelpResponse {
 			"validate": "{ok, ref, head, summary{commits_affected, commits_rewritten, dates_changed, before{min,max}, after{min,max}}, resolved_operations[], warnings[], errors[]}",
 			"apply":    "{ok, ref, head (pre-rewrite tip), new_head (tip after rewrite), summary, backup_ref, changed_refs{old_hash: new_hash, a dropped commit maps to the commit now in its place and a dropped root to \"\"}, updated_refs[], warnings[], errors[]}",
 			"backups":  "{ok, backups[{name, ref, kind, created_at}]}",
-			"restore":  "{ok, backup_ref, undo_backup_ref, restored_refs[], warnings[], errors[]}",
+			"restore":  "{ok, backup_ref, undo_backup_ref?, restored_refs[], warnings[], errors[]}",
 			"failure":  "{ok: false, ref?, head?, errors[]} for invocation errors (unknown_command, invalid_flag) and whenever list or backups fail",
 		},
 		ErrorCodes: []string{
@@ -169,6 +169,7 @@ func toolHelp() HelpResponse {
 		WarningCodes: []string{
 			"branch_not_moved",
 			"branch_not_restored",
+			"branch_recreated_without_undo",
 			"committer_matches_author",
 			"date_after_child",
 			"date_before_parent",
@@ -189,7 +190,7 @@ func toolHelp() HelpResponse {
 			"apply validates the plan, including a full in-memory replay, before rewriting history.",
 			"apply rewrites the plan's local branch; a ref of HEAD while HEAD is detached, a non-branch ref, a branch checked out in another worktree, a merge, cherry-pick, revert, rebase or bisect in progress on the branch in any worktree (operation_in_progress), and changes to the boundary commits of a shallow clone, whose parents are missing (shallow_boundary), are refused.",
 			"apply moves every ref in one atomic transaction (recorded in the reflog) that also records a backup: refs/backtrack-backup/<name>/<branch> holds each moved branch's old commit and refs/backtrack-rewritten/<name>/<branch> its new one. Either all branches move and the backup exists, or nothing changes.",
-			"restore only resets branches that still point where the rewrite left them unless --force is given, and saves the branches it moves as an undo backup first.",
+			"restore saves the previous tips of existing branches it resets. Restoring that backup leaves recreated branches in place.",
 			"Replays never run git hooks and keep commit messages byte for byte.",
 			"Tags are never moved; tag_not_moved warns when a tag points at a rewritten commit.",
 			"restore refuses to run without --yes.",

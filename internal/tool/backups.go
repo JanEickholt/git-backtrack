@@ -25,10 +25,8 @@ type BackupsResponse struct {
 }
 
 type RestoreResponse struct {
-	OK        bool   `json:"ok"`
-	BackupRef string `json:"backup_ref,omitempty"`
-	// UndoBackupRef holds the restored branches as they were before this
-	// restore; restoring it undoes the restore.
+	OK            bool      `json:"ok"`
+	BackupRef     string    `json:"backup_ref,omitempty"`
 	UndoBackupRef string    `json:"undo_backup_ref,omitempty"`
 	RestoredRefs  []string  `json:"restored_refs,omitempty"`
 	Warnings      []Warning `json:"warnings,omitempty"`
@@ -103,9 +101,12 @@ func runRestore(args []string, stdout io.Writer, stderr io.Writer) int {
 		writeJSON(stdout, RestoreResponse{OK: false, BackupRef: backupPrefix, Errors: []Error{errorObject("restore_failed", err.Error())}}, *compact)
 		return 1
 	}
-	warnings := make([]Warning, 0, len(restored.Skipped))
+	warnings := make([]Warning, 0, len(restored.Skipped)+len(restored.Recreated))
 	for _, ref := range restored.Skipped {
 		warnings = append(warnings, Warning{Code: "branch_not_restored", Message: ref.Ref + " was not restored: " + ref.Reason})
+	}
+	for _, ref := range restored.Recreated {
+		warnings = append(warnings, Warning{Code: "branch_recreated_without_undo", Message: ref + " was recreated. Undo will leave it in place."})
 	}
 	if len(restored.Restored) == 0 {
 		writeJSON(stdout, RestoreResponse{OK: false, BackupRef: backupPrefix, Warnings: warnings, Errors: []Error{errorObject("nothing_restored", "no branch of the backup was restored; see warnings")}}, *compact)

@@ -8,6 +8,7 @@ import (
 
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/Jan/git-backtrack/internal/gitops"
 )
@@ -153,10 +154,31 @@ func (m Model) handleRestoreConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.revertStatus = fmt.Sprintf("Restore failed: %v", err)
 			return m, nil
 		}
-		m.revertStatus = fmt.Sprintf("Restored %s (undo with backup %s)", plan.Backup, strings.TrimPrefix(result.UndoBackup, "refs/backtrack-backup/"))
+		m.revertStatus = m.restoreStatus(plan.Backup, result)
 		return m, m.refresh()
 	}
 	return m, nil
+}
+
+func (m Model) restoreStatus(backup string, result *gitops.RestoreResult) string {
+	undo := strings.TrimPrefix(result.UndoBackup, "refs/backtrack-backup/")
+	if len(result.Recreated) == 0 {
+		return fmt.Sprintf("Restored %s (undo with backup %s)", backup, undo)
+	}
+	status := "Restored " + strings.TrimPrefix(backup, "refs/backtrack-backup/")
+	if undo != "" {
+		status += " (undo backup " + undo + ")"
+	}
+	names := make([]string, len(result.Recreated))
+	for i, ref := range result.Recreated {
+		names[i] = strings.TrimPrefix(ref, "refs/heads/")
+	}
+	wrap := lipgloss.NewStyle().Width(m.width)
+	message := wrap.Render(status + "\nRecreated without undo: " + strings.Join(names, ", "))
+	if m.height > 0 && lipgloss.Height(message) > m.height-3 {
+		return wrap.Render(fmt.Sprintf("%s\nRecreated %d branches without undo (names omitted).", status, len(names)))
+	}
+	return message
 }
 
 func (m Model) renderConfirmView() string {
@@ -378,9 +400,12 @@ func (m Model) renderRestoreConfirmView() string {
 		b.WriteString(statusStyle.Render("No branch would move."))
 		b.WriteString("\n")
 	}
+	recreated := 0
 	for _, move := range plan.Moves {
 		from := "(deleted)"
-		if !move.From.IsZero() {
+		if move.From.IsZero() {
+			recreated++
+		} else {
 			from = move.From.String()[:7]
 		}
 		fmt.Fprintf(&b, "  %s: %s -> %s\n", move.Ref.Short(), from, move.To.String()[:7])
@@ -391,7 +416,17 @@ func (m Model) renderRestoreConfirmView() string {
 	}
 	if len(plan.Moves) > 0 {
 		b.WriteString("\n")
-		b.WriteString(statusStyle.Render("The moved branches are saved as a new backup first, so this restore can be undone."))
+		status := "The moved branches are saved as a new backup first, so this restore can be undone."
+		if recreated == len(plan.Moves) {
+			status = "This restore only recreates deleted branches. There is no undo backup."
+		} else if recreated > 0 {
+			status = "Undo covers existing branches only. Recreated branches will stay in place."
+		}
+		style := statusStyle
+		if recreated > 0 {
+			style = style.Width(m.width)
+		}
+		b.WriteString(style.Render(status))
 		b.WriteString("\n")
 	}
 	b.WriteString("\n")
