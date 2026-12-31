@@ -404,7 +404,7 @@ const commitRecordMarker = "\x1e"
 // loadStats returns the line stats of the commits git log selects with args
 // (and stdin, if any); merges count against their first parent.
 func (r *Repository) loadStats(stdin io.Reader, args ...string) (map[plumbing.Hash]CommitStats, error) {
-	output, err := execGit(r.path, stdin, nil, append([]string{"log", "--no-color", "--numstat", "--diff-merges=first-parent", "--format=" + commitRecordMarker + "%H%x1f%x1f"}, args...)...)
+	output, err := execGit(r.path, stdin, nil, append([]string{"log", "--no-color", "--numstat", "--root", "--diff-merges=first-parent", "--format=" + commitRecordMarker + "%H%x1f%x1f"}, args...)...)
 	if err != nil {
 		return nil, err
 	}
