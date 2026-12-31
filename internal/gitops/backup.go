@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -133,6 +134,7 @@ type RestorePlan struct {
 	Skipped []SkippedRef
 
 	headBranch plumbing.ReferenceName
+	force      bool
 }
 
 type RestoreResult struct {
@@ -176,7 +178,7 @@ func (hr *HistoryRewriter) PlanRestore(backupPrefix string, force bool) (*Restor
 		return nil, err
 	}
 
-	plan := &RestorePlan{Backup: backupPrefix}
+	plan := &RestorePlan{Backup: backupPrefix, force: force}
 	if head, err := hr.repo.repo.Head(); err == nil && head.Name().IsBranch() && !hr.repo.isBare() {
 		plan.headBranch = head.Name()
 	}
@@ -207,6 +209,18 @@ func (hr *HistoryRewriter) PlanRestore(backupPrefix string, force bool) (*Restor
 // Restore applies a restore plan in one atomic transaction that also records
 // an undo backup of the moved branches.
 func (hr *HistoryRewriter) Restore(plan *RestorePlan) (*RestoreResult, error) {
+	current, err := hr.PlanRestore(plan.Backup, plan.force)
+	if err != nil {
+		return nil, err
+	}
+	if current.headBranch != plan.headBranch || !slices.Equal(current.Moves, plan.Moves) ||
+		!slices.Equal(current.Current, plan.Current) || !slices.Equal(current.Skipped, plan.Skipped) {
+		return nil, fmt.Errorf("repository changed since the restore preview; review the backup again")
+	}
+	return hr.applyRestore(current)
+}
+
+func (hr *HistoryRewriter) applyRestore(plan *RestorePlan) (*RestoreResult, error) {
 	result := &RestoreResult{Skipped: plan.Skipped, Restored: append([]string(nil), plan.Current...)}
 	for _, move := range plan.Moves {
 		result.Restored = append(result.Restored, move.Ref.String())
@@ -237,7 +251,7 @@ func (hr *HistoryRewriter) RestoreFromBackup(backupPrefix string, force bool) (*
 	if err != nil {
 		return nil, err
 	}
-	return hr.Restore(plan)
+	return hr.applyRestore(plan)
 }
 
 // ListBackups returns every backup prefix, oldest first.
