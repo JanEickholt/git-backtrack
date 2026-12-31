@@ -169,7 +169,7 @@ Hashes may be full 40-character hashes or unambiguous hex prefixes of at least 7
 
 ### Warnings
 
-`validate` and `apply` responses may include `warnings`. They never block the rewrite; they point out side effects worth reviewing.
+`validate`, `apply` and `restore` responses may include `warnings`. They point out side effects worth reviewing.
 
 - `date_before_parent` / `date_after_child` — a commit whose date the plan changes (an edit, or a fold carrying its anchor's date) ends up earlier than its parent's, or later than a child's, post-plan author date. Parent edges follow the rewritten history: a dropped commit gives way to its first parent.
 - `committer_matches_author` — an explicit `committer_date` equals the `author_date`.
@@ -179,8 +179,9 @@ Hashes may be full 40-character hashes or unambiguous hex prefixes of at least 7
 - `signature_removed` — a rewritten commit is signed, but signing is off (`commit.gpgsign`) and its author has no per-email key, so its rewrite will be unsigned.
 - `tag_not_moved` — a tag points at a rewritten commit; tags never move, so it keeps the old history reachable.
 - `branch_not_moved` — another branch's tip is rewritten but it stays on the old history (checked out in another worktree, or all its commits were dropped).
-- `unsigned_commit` (apply with `--allow-unsigned`) — the rewrite of this commit was left unsigned because no key exists for its author. Like every warning, it names the original commit.
+- `unsigned_commit` (apply with `--allow-unsigned`) — the rewrite of this commit was left unsigned because no key exists for its author. It names the original commit.
 - `branch_not_restored` (restore) — a branch of the backup was left alone; the message says why.
+- `branch_recreated_without_undo` (restore) names a deleted branch that restore recreated. Undo leaves it in place.
 
 ### Backups and restore
 
@@ -196,7 +197,11 @@ Every `apply` that moves a ref records a backup in the same atomic transaction: 
 }
 ```
 
-`restore` (requires `--yes`) sets the branches of a backup back to their old tips in one transaction. Without `--backup` it picks the latest `rewrite` backup; `--backup` accepts a bare name, the full prefix ref, or a ref with branch suffix. It only resets a branch that still points where the rewrite left it; a branch that got new commits, was reset or was deleted after the backup is skipped with `branch_not_restored` unless `--force` is given. Before moving anything, restore saves the branches it moves as a `restore` backup and reports it as `undo_backup_ref`; restoring that backup undoes the restore. A branch with a merge, rebase or bisect in progress is skipped even with `--force`, since moving it would break that operation. When no branch could be restored, it fails with `nothing_restored`. Pass `--ref main` to check out a branch afterwards.
+`restore` requires `--yes` and restores branches to their saved tips in one transaction. Without `--backup` it picks the latest `rewrite` backup. You can pass a bare name, the full prefix ref or a ref with a branch suffix. Pass `--ref main` to check out a branch afterwards.
+
+When the backup records rewritten tips, restore skips branches that moved or were deleted since the rewrite and reports `branch_not_restored`. Use `--force` to reset moved branches and recreate deleted ones. Older backups without rewritten tips can do both without `--force`. A branch with a merge, rebase or bisect in progress is skipped even with `--force`. If no branch could be restored, the command fails with `nothing_restored`.
+
+**Undo covers only existing branches that restore resets.** Their previous tips are saved in a `restore` backup. Pass its `undo_backup_ref` to `restore --backup` to put those tips back. Recreated branches stay in place. Each has a `branch_recreated_without_undo` warning naming its full ref. If restore only recreates branches or finds them already at their saved tips, the response omits `undo_backup_ref`.
 
 ```sh
 git-backtrack restore --path . --json --yes --backup 20260701-120000 --ref main

@@ -239,6 +239,9 @@ func (m Model) visibleListRows() int {
 	if maxRows <= 0 {
 		maxRows = 20
 	}
+	if lines := lipgloss.Height(m.revertStatus); lines > 1 {
+		return max(1, maxRows-lines)
+	}
 	return maxRows
 }
 
@@ -315,10 +318,7 @@ func (m Model) renderListView() string {
 		b.WriteString(statusStyle.Render(m.revertStatus))
 		b.WriteString("\n")
 	}
-	maxRows := m.height - 2
-	if maxRows <= 0 {
-		maxRows = 20
-	}
+	maxRows := m.visibleListRows()
 	if m.options.CleanView {
 		m.renderFlatRows(&b, maxRows, selectedCount, renderCleanCommit)
 		return b.String()

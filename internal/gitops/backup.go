@@ -142,9 +142,8 @@ type RestoreResult struct {
 	// their backed-up commit after the restore, sorted.
 	Restored []string
 	// Skipped lists backed-up branches left as they are.
-	Skipped []SkippedRef
-	// UndoBackup is the backup of the moved branches taken by this restore;
-	// restoring it undoes the restore. Empty when nothing moved.
+	Skipped    []SkippedRef
+	Recreated  []string
 	UndoBackup string
 }
 
@@ -224,6 +223,9 @@ func (hr *HistoryRewriter) applyRestore(plan *RestorePlan) (*RestoreResult, erro
 	result := &RestoreResult{Skipped: plan.Skipped, Restored: append([]string(nil), plan.Current...)}
 	for _, move := range plan.Moves {
 		result.Restored = append(result.Restored, move.Ref.String())
+		if move.From.IsZero() {
+			result.Recreated = append(result.Recreated, move.Ref.String())
+		}
 	}
 	sort.Strings(result.Restored)
 	if len(plan.Moves) == 0 {
@@ -238,10 +240,14 @@ func (hr *HistoryRewriter) applyRestore(plan *RestorePlan) (*RestoreResult, erro
 	for i, move := range plan.Moves {
 		moves[i] = refUpdate{Name: move.Ref, New: move.To, Old: move.From}
 	}
-	if err := hr.moveRefs(moves, plan.headBranch, undo, "git-backtrack: restore "+plan.Backup+" (backup "+undo+")"); err != nil {
+	message := "git-backtrack: restore " + plan.Backup
+	if len(result.Recreated) < len(plan.Moves) {
+		result.UndoBackup = undo
+		message += " (backup " + undo + ")"
+	}
+	if err := hr.moveRefs(moves, plan.headBranch, undo, message); err != nil {
 		return nil, err
 	}
-	result.UndoBackup = undo
 	return result, nil
 }
 
