@@ -163,7 +163,12 @@ func (m Model) handleRestoreConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) restoreStatus(backup string, result *gitops.RestoreResult) string {
 	undo := strings.TrimPrefix(result.UndoBackup, "refs/backtrack-backup/")
 	if len(result.Recreated) == 0 {
-		return fmt.Sprintf("Restored %s (undo with backup %s)", backup, undo)
+		prefix := "Restored " + backup + " (undo with backup"
+		status := prefix + " " + undo + ")"
+		if m.width > 0 && lipgloss.Width(status) > m.width {
+			return lipgloss.NewStyle().Width(m.width).Render(prefix + "\n" + undo + ")")
+		}
+		return status
 	}
 	status := "Restored " + strings.TrimPrefix(backup, "refs/backtrack-backup/")
 	if undo != "" {
