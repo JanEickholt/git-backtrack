@@ -104,7 +104,11 @@ func TestRestoreSkipsBranchesThatMovedSinceTheRewrite(t *testing.T) {
 		t.Fatalf("main = %s, want the new work %s kept", got, work)
 	}
 
-	restored, err := rewriter.RestoreFromBackup(result.BackupRef, true)
+	forced, err := rewriter.PlanRestore(result.BackupRef, true)
+	if err != nil {
+		t.Fatalf("plan forced restore: %v", err)
+	}
+	restored, err := rewriter.Restore(forced)
 	if err != nil {
 		t.Fatalf("forced restore: %v", err)
 	}
@@ -197,5 +201,55 @@ func TestRestoreSkipsBranchWithRebaseInProgress(t *testing.T) {
 	}
 	if got := rev(t, dir, "main"); got != rewritten {
 		t.Fatalf("main moved to %s", got)
+	}
+}
+
+func TestRestoreRejectsStalePreview(t *testing.T) {
+	for _, change := range []string{"switch checkout", "linked worktree", "start merge", "remove backup"} {
+		t.Run(change, func(t *testing.T) {
+			dir := initGitRepo(t)
+			commitFile(t, dir, "base", "base\n", "base")
+			commitFile(t, dir, "extra", "extra\n", "extra")
+			gitOutput(t, dir, "branch", "-m", "topic/recovery")
+			repo, err := Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rewriter := NewHistoryRewriter(repo)
+			backup := dropCommit(t, rewriter, rev(t, dir, "HEAD")).BackupRef
+			if change == "linked worktree" {
+				gitOutput(t, dir, "switch", "-c", "other")
+			}
+			plan, err := rewriter.PlanRestore(backup, change == "start merge")
+			if err != nil || len(plan.Moves) != 1 {
+				t.Fatalf("plan = %+v, %v", plan, err)
+			}
+
+			trees := []string{dir}
+			switch change {
+			case "switch checkout":
+				gitOutput(t, dir, "switch", "-c", "other")
+			case "linked worktree":
+				linked := filepath.Join(t.TempDir(), "linked")
+				gitOutput(t, dir, "worktree", "add", linked, "topic/recovery")
+				trees = append(trees, linked)
+			case "start merge":
+				gitOutput(t, dir, "merge", "--no-ff", "--no-commit", "-s", "ours", backup+"/topic/recovery")
+			case "remove backup":
+				gitOutput(t, dir, "update-ref", "-d", backup+"/topic/recovery")
+			}
+			before := gitOutput(t, dir, "show-ref")
+			if result, err := rewriter.Restore(plan); err == nil {
+				t.Errorf("stale restore succeeded: %+v", result)
+			}
+			if after := gitOutput(t, dir, "show-ref"); after != before {
+				t.Errorf("refs changed from %s to %s", before, after)
+			}
+			for _, tree := range trees {
+				if status := gitOutput(t, tree, "status", "--porcelain"); status != "" {
+					t.Errorf("checkout no longer clean: %s", status)
+				}
+			}
+		})
 	}
 }
