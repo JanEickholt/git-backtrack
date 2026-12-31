@@ -141,36 +141,57 @@ func (r *Repository) ListCommitsFromRefWithStats(refName string, order GraphOrde
 // topological order (children before parents), which date-based sorting
 // cannot guarantee once dates were rewritten out of order.
 func (r *Repository) ListCommitsTopo(refName string, includeStats bool) ([]CommitInfo, error) {
-	return r.ListCommitsFromRefWindowWithStats(refName, includeStats, 0, 0, LogFilter{})
+	return r.ListCommitsFromRefWithStats(refName, GraphOrderTopo, includeStats)
 }
 
-func (r *Repository) ListCommitsFromRefWindowWithStats(refName string, includeStats bool, limit int, offset int, filter LogFilter) ([]CommitInfo, error) {
-	email, err := filter.EmailPattern()
-	if err != nil {
-		return nil, err
-	}
-	here := filter.filtersHere()
-	args := append([]string{"--topo-order"}, filter.GitArgs()...)
-	if !here && offset > 0 {
-		args = append(args, "--skip="+strconv.Itoa(offset))
-	}
-	if !here && limit > 0 {
-		args = append(args, "--max-count="+strconv.Itoa(limit))
-	}
-	args = append(args, refName)
+type CommitList struct {
+	Total   int
+	repo    *Repository
+	refName string
+	filter  LogFilter
+	matches []CommitInfo
+}
 
-	commits, err := r.listCommitInfo(includeStats && !here, args...)
-	if err != nil {
-		return nil, err
-	}
-	if here {
-		kept := commits[:0]
+func (r *Repository) PrepareCommitList(refName string, filter LogFilter) (*CommitList, error) {
+	list := &CommitList{repo: r, refName: refName, filter: filter}
+	if filter.filtersHere() {
+		email, err := filter.EmailPattern()
+		if err != nil {
+			return nil, err
+		}
+		args := append([]string{"--topo-order"}, filter.GitArgs()...)
+		commits, err := r.listCommitInfo(false, append(args, refName)...)
+		if err != nil {
+			return nil, err
+		}
+		list.matches = commits[:0]
 		for _, commit := range commits {
 			if filter.keep(commit, email) {
-				kept = append(kept, commit)
+				list.matches = append(list.matches, commit)
 			}
 		}
-		commits = kept[min(max(offset, 0), len(kept)):]
+		list.Total = len(list.matches)
+		return list, nil
+	}
+
+	args := []string{"rev-list", "--count"}
+	args = append(args, filter.GitArgs()...)
+	args = append(args, refName)
+	output, err := r.gitOutput(args...)
+	if err != nil {
+		return nil, err
+	}
+	list.Total, err = strconv.Atoi(strings.TrimSpace(output))
+	if err != nil {
+		return nil, fmt.Errorf("parse commit count: %w", err)
+	}
+	return list, nil
+}
+
+func (list *CommitList) Window(includeStats bool, limit, offset int) ([]CommitInfo, error) {
+	var commits []CommitInfo
+	if list.filter.filtersHere() {
+		commits = list.matches[min(max(offset, 0), len(list.matches)):]
 		if limit > 0 && len(commits) > limit {
 			commits = commits[:limit]
 		}
@@ -179,40 +200,31 @@ func (r *Repository) ListCommitsFromRefWindowWithStats(refName string, includeSt
 			for i := range commits {
 				hashes[i] = commits[i].Hash
 			}
-			stats, err := r.LoadCommitStats(hashes)
+			stats, err := list.repo.LoadCommitStats(hashes)
 			if err != nil {
 				return nil, err
 			}
 			attachStats(commits, stats)
 		}
+	} else {
+		args := append([]string{"--topo-order"}, list.filter.GitArgs()...)
+		if offset > 0 {
+			args = append(args, "--skip="+strconv.Itoa(offset))
+		}
+		if limit > 0 {
+			args = append(args, "--max-count="+strconv.Itoa(limit))
+		}
+		var err error
+		commits, err = list.repo.listCommitInfo(includeStats, append(args, list.refName)...)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	branchName := ""
-	if strings.HasPrefix(refName, "refs/heads/") {
-		branchName = strings.TrimPrefix(refName, "refs/heads/")
+	if branchName, ok := strings.CutPrefix(list.refName, "refs/heads/"); ok {
+		list.repo.markUnpushedCommits(commits, branchName)
 	}
-	r.markUnpushedCommits(commits, branchName)
-
 	return commits, nil
-}
-
-func (r *Repository) CountCommitsFromRef(refName string, filter LogFilter) (int, error) {
-	if filter.filtersHere() {
-		commits, err := r.ListCommitsFromRefWindowWithStats(refName, false, 0, 0, filter)
-		return len(commits), err
-	}
-	args := []string{"rev-list", "--count"}
-	args = append(args, filter.GitArgs()...)
-	args = append(args, refName)
-	output, err := r.gitOutput(args...)
-	if err != nil {
-		return 0, err
-	}
-	count, err := strconv.Atoi(strings.TrimSpace(output))
-	if err != nil {
-		return 0, fmt.Errorf("parse commit count: %w", err)
-	}
-	return count, nil
 }
 
 // CheckAuthorPattern reports whether git can compile pattern as an --author

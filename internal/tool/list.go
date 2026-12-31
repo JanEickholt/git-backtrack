@@ -109,14 +109,15 @@ func runList(args []string, stdout io.Writer, stderr io.Writer) int {
 		writeJSON(stdout, failureResponse{Errors: []Error{errorObject("resolve_ref_failed", err.Error())}}, *compact)
 		return 1
 	}
-	total, err := repo.CountCommitsFromRef(ref, filter)
+	list, err := repo.PrepareCommitList(ref, filter)
 	if err != nil {
 		writeJSON(stdout, failureResponse{Ref: ref, Head: refHash, Errors: []Error{errorObject("count_commits_failed", err.Error())}}, *compact)
 		return 1
 	}
 
+	total := list.Total
 	effectiveLimit, effectiveOffset, remaining, truncated := listWindow(total, *limit, *offset, *all)
-	commits, err := repo.ListCommitsFromRefWindowWithStats(ref, includeStats, effectiveLimit, effectiveOffset, filter)
+	commits, err := list.Window(includeStats, effectiveLimit, effectiveOffset)
 	if err != nil {
 		writeJSON(stdout, failureResponse{Ref: ref, Head: refHash, Errors: []Error{errorObject("list_commits_failed", err.Error())}}, *compact)
 		return 1

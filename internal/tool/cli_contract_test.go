@@ -106,6 +106,28 @@ func TestListAuthorAndEmailFiltersCombine(t *testing.T) {
 	}
 }
 
+func TestListPagesAfterFiltering(t *testing.T) {
+	dir := initGitRepo(t)
+	commitFileWithIdentityDate(t, dir, "a.txt", "a\n", "oldest", "Alice", "alice@example.com", "2024-01-01T10:00:00Z")
+	commitFileWithIdentityDate(t, dir, "b.txt", "b\nb\n", "middle", "Alice", "alice@example.com", "2024-01-01T11:00:00Z")
+	commitFileWithIdentityDate(t, dir, "c.txt", "c\n", "other email", "Bob", "bob@example.org", "2024-01-01T12:00:00Z")
+	commitFileWithIdentityDate(t, dir, "d.txt", "d\n", "newest", "Alice", "alice@example.com", "2024-01-01T13:00:00Z")
+	commitFileWithIdentityDate(t, dir, "e.txt", "e\n", "other day", "Alice", "alice@example.com", "2024-01-02T10:00:00Z")
+
+	args := []string{"--email", "alice", "--date", "2024-01-01", "--fields", "subject,additions", "--limit", "1"}
+	page := runListResponse(t, dir, append(args, "--offset", "1")...)
+	if page.Total != 3 || page.Offset != 1 || page.Limit != 1 || page.Remaining != 1 || !page.Truncated || len(page.Commits) != 1 {
+		t.Fatalf("expected the middle of 3 matches, got %+v", page)
+	}
+	if c := page.Commits[0]; c.Subject != "middle" || c.Additions == nil || *c.Additions != 2 {
+		t.Fatalf("expected middle with 2 additions, got %+v", c)
+	}
+	end := runListResponse(t, dir, append(args, "--offset", "10")...)
+	if end.Total != 3 || end.Offset != 3 || end.Limit != 0 || end.Remaining != 0 || end.Truncated || len(end.Commits) != 0 {
+		t.Fatalf("expected an empty page after 3 matches, got %+v", end)
+	}
+}
+
 func TestValidateRejectsPlanWithoutOperationsAndBrokenIdentities(t *testing.T) {
 	dir := initGitRepo(t)
 	commitFile(t, dir, "a.txt", "a\n", "a")
