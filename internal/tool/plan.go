@@ -139,9 +139,9 @@ func validatePlan(repo *gitops.Repository, plan Plan) validationResult {
 		return result
 	}
 	result.rewrite = rewrite
-	result.warnings = append(result.warnings, validateDateOrdering(changes, commits)...)
+	summary, dateWarnings := buildPlanSummary(changes, commits)
+	result.warnings = append(result.warnings, dateWarnings...)
 	result.warnings = append(result.warnings, rewriteWarnings(rewrite)...)
-	summary := buildPlanSummary(changes, commits)
 	summary.CommitsRewritten = rewrite.Rewritten()
 	result.summary = &summary
 	return result
