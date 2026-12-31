@@ -463,10 +463,8 @@ func (r *Repository) ResolveRevision(revision string) (refName string, commit pl
 	if strings.HasPrefix(revision, "-") {
 		return "", plumbing.ZeroHash, fmt.Errorf("%q is not a revision", revision)
 	}
-	if !strings.HasPrefix(revision, "refs/") && revision != "HEAD" {
-		if _, err := r.gitOutput("show-ref", "--verify", "--quiet", "refs/heads/"+revision); err == nil {
-			revision = "refs/heads/" + revision
-		}
+	if r.preferLocalBranch(revision) {
+		revision = "refs/heads/" + revision
 	}
 	// Peeled in a second step: a suffix would change what :/<text> searches.
 	object, err := r.gitOutput("rev-parse", "--verify", "--quiet", revision)
@@ -478,6 +476,27 @@ func (r *Repository) ResolveRevision(revision string) (refName string, commit pl
 	}
 	name, _ := r.gitOutput("rev-parse", "--symbolic-full-name", revision)
 	return strings.TrimSpace(name), plumbing.NewHash(strings.TrimSpace(object)), nil
+}
+
+func (r *Repository) preferLocalBranch(revision string) bool {
+	if strings.HasPrefix(revision, "refs/") || revision == "HEAD" {
+		return false
+	}
+	i := strings.IndexAny(revision, "^~")
+	if i < 0 {
+		_, err := r.gitOutput("show-ref", "--verify", "--quiet", "refs/heads/"+revision)
+		return err == nil
+	}
+	base := revision[:i]
+	if base == "" || base == "HEAD" || plumbing.IsHash(base) {
+		return false
+	}
+	tag := "refs/tags/" + base
+	if _, err := r.gitOutput("show-ref", "--verify", "--quiet", "refs/heads/"+base, tag); err != nil {
+		return false
+	}
+	name, err := r.gitOutput("-c", "core.warnAmbiguousRefs=false", "rev-parse", "--verify", "--quiet", "--symbolic-full-name", base)
+	return err == nil && strings.TrimSpace(name) == tag
 }
 
 func (r *Repository) ListBranches() ([]string, error) {
